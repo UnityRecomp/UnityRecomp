@@ -13,10 +13,6 @@ The project translates eligible game code into C++ and builds it against the mat
 | Among Us (2020) | Menus and Freeplay gameplay tested |
 | Heart Potion | Reported working in local tests |
 | Temple Run 2 | Partial startup; not fully playable |
-| Among Us (current) | Experimental build in progress |
-| UNO | Experimental; not verified |
-| Traffic Rider | Unsupported Unity/metadata layout in current pipeline |
-| Free Fire | Unsupported metadata format |
 
 ## Intended build environment
 
