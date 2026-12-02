@@ -4,7 +4,7 @@ Experimental static recompiler for Android ARM64 Unity IL2CPP games targeting Wi
 
 The project translates eligible game code into C++ and builds it against the matching native Unity IL2CPP runtime. It is not an Android emulator.
 
-**Repository status:** initial documentation. The source tree still needs to be uploaded. Compatibility reports below refer to earlier local development tests, not a verified build of this repository.
+**Repository status:** experimental source release. Compatibility reports below refer to earlier local development tests; a clean build of this repository is not yet verified.
 
 ## Compatibility
 
@@ -30,6 +30,6 @@ Once the source tree and necessary dependencies are available, the intended entr
 
 This repository is intended to contain recompilation tooling, not game APKs, proprietary Unity binaries, or redistributed game assets. Use only software and assets you are authorized to use. Protected or unsupported metadata formats are not supported.
 
-The project builds on techniques and code from GoSRecomp and uses components derived from Robolectric. Preserve upstream copyright notices and applicable license terms. Dependency and licensing review is pending before the full source release.
+The project builds on techniques and code from GoSRecomp and uses components derived from Robolectric. Preserve upstream copyright notices and applicable license terms. Upstream license texts are in `licenses/`. A complete dependency and licensing review is still pending.
 
 UnityRecomp is an independent experimental project and is not affiliated with Unity or the game developers.
