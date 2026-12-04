@@ -14,7 +14,6 @@ import argparse, concurrent.futures as cf, glob, hashlib, os, subprocess, sys, t
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-sys.path.insert(0, HERE)  # python -I leaves the script's folder out
 RUNTIME = os.path.join(ROOT, "recomp", "runtime")
 WINBUILD = os.path.join(ROOT, "recomp", "winbuild")
 XLAT = os.path.join(ROOT, "recomp", "xlat")
@@ -39,13 +38,59 @@ def libil2cpp_sources(L):
     return sorted(out)
 
 
+
+def available_memory():
+    import ctypes
+
+    class MemoryStatus(ctypes.Structure):
+        _fields_ = [
+            ("length", ctypes.c_uint32),
+            ("load", ctypes.c_uint32),
+            ("total", ctypes.c_uint64),
+            ("available", ctypes.c_uint64),
+            ("page", ctypes.c_uint64),
+            ("page_available", ctypes.c_uint64),
+            ("virtual", ctypes.c_uint64),
+            ("virtual_available", ctypes.c_uint64),
+            ("extended", ctypes.c_uint64)
+        ]
+
+    state = MemoryStatus()
+    state.length = ctypes.sizeof(state)
+
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(
+        ctypes.byref(state)
+    ):
+        raise ctypes.WinError()
+
+    return state.available
+
+
+def memory_jobs(requested):
+    try:
+        free = available_memory()
+    except (OSError, AttributeError):
+        return max(1, min(requested, 4))
+
+    reserve = 2 * (1024 ** 3)
+    per_job = 1280 * (1024 ** 2)
+
+    limit = max(1, (free - reserve) // per_job)
+    return max(1, min(requested, limit))
+
+
 def compile_group(name, compiler, flags, sources, out_root, jobs, log):
     key = hashlib.sha1((compiler + " " + " ".join(flags)).encode()).hexdigest()[:10]
     odir = os.path.join(out_root, "obj", f"{name}-{key}")
     os.makedirs(odir, exist_ok=True)
     objs, todo = [], []
+
+    def no_opt(src):
+        return name == 'recomp-recomp_gen' and os.path.basename(os.path.normpath(out_root)).lower() == 'suspects' and os.path.basename(src) == 'recomp_000.cpp'
+
     for src in sources:
         stem = hashlib.sha1(os.path.abspath(src).encode()).hexdigest()[:8] + "_" + os.path.splitext(os.path.basename(src))[0]
+        if no_opt(src): stem += '_O0'
         obj = os.path.join(odir, stem + ".obj")
         objs.append(obj)
         if not os.path.exists(obj) or os.path.getmtime(obj) < os.path.getmtime(src):
@@ -54,7 +99,8 @@ def compile_group(name, compiler, flags, sources, out_root, jobs, log):
 
     def run(item):
         src, obj = item
-        cmd = [compiler] + flags + ["/c", src, "/Fo" + obj]
+        local_flags = [f for f in flags if f != '/O1'] + ['/Od'] if no_opt(src) else flags
+        cmd = [compiler] + local_flags + ["/c", src, "/Fo" + obj]
         r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
         if r.returncode != 0:
             if os.path.exists(obj):
@@ -63,7 +109,9 @@ def compile_group(name, compiler, flags, sources, out_root, jobs, log):
         return src, None
 
     t0 = time.time()
-    with cf.ThreadPoolExecutor(jobs) as ex:
+    workers = min(memory_jobs(jobs), max(1, len(todo)))
+    print(f"  {name}: workers={workers}/{jobs}", flush=True)
+    with cf.ThreadPoolExecutor(workers) as ex:
         for i, (src, err) in enumerate(ex.map(run, todo)):
             if err:
                 failures.append(src)
@@ -81,10 +129,11 @@ def main():
     ap.add_argument("--game-config", required=True, help="per-game glue (addresses of the registration tables)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--recomp", action="append", default=[], help="directory of translated .cpp files")
+    ap.add_argument("--extra-function-table", action="store_true", help="use a translated kExtraFunctionTable")
     ap.add_argument("--extra", action="append", default=[], help="additional glue .cpp files")
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) - 2))
     ap.add_argument("--recomp-jobs", type=int, default=0)
-    ap.add_argument("--clang-cl", default=r"C:\msys64\ucrt64\bin\clang-cl.exe")
+    ap.add_argument("--clang-cl", default=os.environ.get("UNITYRECOMP_CLANG_CL", "clang-cl.exe"))
     a = ap.parse_args()
     L = os.path.abspath(a.unity_il2cpp)
     os.makedirs(a.out, exist_ok=True)
@@ -112,6 +161,9 @@ def main():
                              "/DHAVE_BDWGC_GC", "/DNET_4_0=1", "/DUNICODE", "/D_UNICODE",
                              "/DIL2CPP_ENABLE_PLATFORM_THREAD_STACKSIZE=1", "/bigobj", "/DWINDOWS_SDK_BUILD_VERSION=19041",
                              f"/DDUR_METADATA_VERSION={md_version}"] + il2cpp_inc + baselib_flags
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from il2cpp_versions import gc_defines
+    il2cpp_flags += gc_defines(game_dir)  # incremental GC + write barriers, as the game was built
     gc_flags = common + ["/O2", f"/I{L}/external/bdwgc/include", f"/I{L}/external/bdwgc/libatomic_ops/src",
                          "/DNDEBUG", "/DGC_NOT_DLL", "/DALL_INTERIOR_POINTERS=1", "/DGC_GCJ_SUPPORT=1",
                          "/DJAVA_FINALIZATION=1", "/DNO_EXECUTE_PERMISSION=1", "/DGC_NO_THREADS_DISCOVERY=1",
@@ -122,15 +174,20 @@ def main():
     # glue that includes libil2cpp headers
     glue_flags = [f for f in il2cpp_flags if f not in ("/std:c++14", "/std:c++17")] + ["/std:c++17", f"/I{RUNTIME}", f"/I{WINBUILD}",
                                                                   f"/I{XLAT}", f"/I{L}/libil2cpp/icalls"] +         [f"/I{d}" for d in a.recomp]
+
     # Android compatibility layer: UnityEngine.AndroidJNI on an in-process JVM
-    # (recomp/jni). Built when a JDK is installed; jvm.dll is loaded at run time.
+    # (recomp/jni). Built when a JDK is available (tools/jdk.py); the game
+    # loads jvm.dll only when its folder has unityrecomp_java.cfg (dur.bat jvm GAME).
     from jdk import find_jdk
     jdk = find_jdk() if a.recomp else None
     JNI_DIR = os.path.join(ROOT, "recomp", "jni")
     jni_sources = []
     if jdk:
         glue_flags += [f"/I{jdk}/include", f"/I{jdk}/include/win32", f"/I{JNI_DIR}", "/DDUR_HAVE_JNI=1"]
-        jni_sources = [os.path.join(JNI_DIR, f) for f in ("jvm_host.cpp", "jni_icalls.cpp", "jni_managed_il2cpp.cpp", "jni_unity_natives.cpp", "android_natives.cpp")]
+        jni_sources = [os.path.join(JNI_DIR, f) for f in ("jvm_host.cpp", "jni_icalls.cpp", "jni_managed_il2cpp.cpp",
+                                                         "jni_unity_natives.cpp", "android_natives.cpp", "firebase_analytics.cpp")]
+    else:
+        print("aviso: sem JDK 17+ (tools/jdk.py): GameAssembly sem a camada AndroidJNI")
 
     objs, failed = [], []
     api_cpp = os.path.join(L, "libil2cpp", "il2cpp-api.cpp")
@@ -150,6 +207,8 @@ def main():
          jni_sources),
     ]:
         srcs = [s for s in srcs if not s.endswith("field_layout_clang_abi.cpp") or name == "libil2cpp"]
+        if a.extra_function_table:
+            srcs = [s for s in srcs if s != os.path.join(XLAT, "empty_function_table.cpp")]
         o, f = compile_group(name, comp, flags, srcs, a.out, a.jobs, log)
         objs += o
         failed += f

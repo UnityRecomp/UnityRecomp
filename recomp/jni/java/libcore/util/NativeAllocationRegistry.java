@@ -1,58 +1,59 @@
 package libcore.util;
 
+import dur.android.natives.Addresses;
 import java.lang.ref.Cleaner;
+import java.lang.ref.Reference;
+import java.util.Objects;
 
-/**
- * Host replacement of libcore's NativeAllocationRegistry (UnityRecomp,
- * Android compatibility layer). Android's version is built on sun.misc.Cleaner,
- * which ART's libcore has and JDK 9+ removed; this one keeps the same public API
- * and behaviour on java.lang.ref.Cleaner: when the Java object becomes
- * unreachable, freeFunction(nativePtr) runs once (applyFreeFunction, native).
- * It precedes android-all on the class path.
- */
+/** Ties framework native allocations to their owners on a desktop JVM. */
 public class NativeAllocationRegistry {
     private static final Cleaner CLEANER = Cleaner.create();
     private final ClassLoader classLoader;
     private final long freeFunction;
-    private final long size;
-
-    public static NativeAllocationRegistry createNonmalloced(ClassLoader classLoader, long freeFunction, long size) {
-        return new NativeAllocationRegistry(classLoader, freeFunction, size);
-    }
-
-    public static NativeAllocationRegistry createMalloced(ClassLoader classLoader, long freeFunction, long size) {
-        return new NativeAllocationRegistry(classLoader, freeFunction, size);
-    }
-
-    public static NativeAllocationRegistry createMalloced(ClassLoader classLoader, long freeFunction) {
-        return new NativeAllocationRegistry(classLoader, freeFunction, 0);
-    }
 
     public NativeAllocationRegistry(ClassLoader classLoader, long freeFunction, long size) {
         if (size < 0)
-            throw new IllegalArgumentException("Invalid native allocation size: " + size);
+            throw new IllegalArgumentException("Negative allocation size");
         this.classLoader = classLoader;
         this.freeFunction = freeFunction;
-        this.size = size;
+    }
+
+    public static NativeAllocationRegistry createNonmalloced(ClassLoader loader, long freeFunction, long size) {
+        return new NativeAllocationRegistry(loader, freeFunction, size);
+    }
+
+    public static NativeAllocationRegistry createMalloced(ClassLoader loader, long freeFunction, long size) {
+        return new NativeAllocationRegistry(loader, freeFunction, size);
+    }
+
+    public static NativeAllocationRegistry createMalloced(ClassLoader loader, long freeFunction) {
+        return new NativeAllocationRegistry(loader, freeFunction, 0);
     }
 
     public Runnable registerNativeAllocation(Object referent, long nativePtr) {
-        if (referent == null)
-            throw new IllegalArgumentException("referent is null");
+        Objects.requireNonNull(referent, "referent");
         if (nativePtr == 0)
             throw new IllegalArgumentException("nativePtr is null");
-        final long fn = freeFunction;
-        Cleaner.Cleanable c = CLEANER.register(referent, new Runnable() {
-            private boolean done;
-            @Override public synchronized void run() {
-                if (!done) {
-                    done = true;
-                    applyFreeFunction(fn, nativePtr);
+        Cleaner.Cleanable allocation;
+        try {
+            allocation = CLEANER.register(referent, () -> {
+                try {
+                    applyFreeFunction(freeFunction, nativePtr);
+                } finally {
+                    Reference.reachabilityFence(classLoader);
                 }
-            }
-        });
-        return c::clean;
+            });
+        } catch (Error e) {
+            applyFreeFunction(freeFunction, nativePtr);
+            throw e;
+        }
+        return allocation::clean;
     }
 
-    public static native void applyFreeFunction(long freeFunction, long nativePtr);
+    public static void applyFreeFunction(long freeFunction, long nativePtr) {
+        if (!Addresses.applyJavaFree(freeFunction, nativePtr))
+            applyNativeFreeFunction(freeFunction, nativePtr);
+    }
+
+    private static native void applyNativeFreeFunction(long freeFunction, long nativePtr);
 }

@@ -181,13 +181,6 @@ def main():
     c = Counter(f["sec"] for f in funcs)
     lsda = Counter(f["sec"] for f in funcs if f["lsda"])
     print("functions:", len(funcs), dict(c), "with LSDA:", dict(lsda))
-    if "il2cpp" not in img.sections:
-        print("WARNING: no separate il2cpp section.")
-        print("Saving function inventory for analysis only.")
-        with open(out_path, "w", encoding="utf-8") as fp:
-            json.dump({"sections": img.sections, "functions": funcs,
-                       "il2cpp_gaps": None}, fp)
-        return
     g0, g1 = img.sections["il2cpp"]
     gen = sorted((f for f in funcs if f["sec"] == "il2cpp"), key=lambda f: f["addr"])
     covered = sum(f["size"] for f in gen)

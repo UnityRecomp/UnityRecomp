@@ -14,15 +14,21 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--unity-il2cpp", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--ndk", default=os.environ.get("ANDROID_NDK_HOME") or os.environ.get("ANDROID_NDK_ROOT") or r"C:\Android\ndk\android-ndk-r27c")
+    ap.add_argument("--ndk", default=os.environ.get("ANDROID_NDK_HOME") or os.environ.get("ANDROID_NDK_ROOT"))
     ap.add_argument("--opt", default="-O2")
-    ap.add_argument("--clang", default=r"C:\msys64\ucrt64\bin\clang")
+    ap.add_argument("--clang", default=os.environ.get("UNITYRECOMP_CLANG", "clang"))
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) - 2))
     a = ap.parse_args()
     L = os.path.abspath(a.unity_il2cpp)
     # MSYS2's clang (any recent clang with the AArch64 target) over the NDK sysroot
     cxx, cc = a.clang + "++.exe", a.clang + ".exe"
-    sysroot = os.path.join(a.ndk, "toolchains", "llvm", "prebuilt", "linux-x86_64", "sysroot")
+    if not a.ndk:
+        ap.error("set ANDROID_NDK_HOME to the Android NDK directory or pass --ndk")
+    prebuilt = os.path.join(a.ndk, "toolchains", "llvm", "prebuilt")
+    sysroots = [os.path.join(prebuilt, host, "sysroot") for host in ("windows-x86_64", "linux-x86_64")]
+    sysroot = next((candidate for candidate in sysroots if os.path.isdir(candidate)), None)
+    if sysroot is None:
+        ap.error("Android NDK sysroot not found under " + prebuilt)
     common = ["--target=aarch64-linux-android21", "--sysroot=" + sysroot, a.opt, "-g0", "-fPIC", "-ffunction-sections", "-fdata-sections",
               "-fstack-protector-strong", "-w", "-DNDEBUG", "-DRUNTIME_IL2CPP", "-DHAVE_BDWGC_GC", "-DNET_4_0=1",
               "-DGC_NOT_DLL", "-DIL2CPP_ENABLE_PLATFORM_THREAD_STACKSIZE=1",

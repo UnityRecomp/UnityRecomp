@@ -162,6 +162,8 @@ def glue(game):
         "--reverse", os.path.join(g, "reverse_wrappers.json"))
     flags = ("/nologo /EHsc /MT /GS- /W0 /utf-8 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX /D_WIN32_WINNT=0x0A00 /O1 "
              "/std:c++17 /DNDEBUG /DGC_NOT_DLL /DRUNTIME_IL2CPP /DHAVE_BDWGC_GC /DNET_4_0=1 /DUNICODE /D_UNICODE /bigobj").split()
+    from il2cpp_versions import gc_defines
+    flags += gc_defines(g)
     for inc in ("libil2cpp", "libil2cpp/pch", "external/bdwgc/include", "external/xxHash", "external/zlib",
                 "external/mono", "external/google", "libil2cpp/icalls"):
         flags.append("/I" + os.path.join(L, inc))
@@ -180,9 +182,21 @@ def glue(game):
 
 def build(game):
     g, cfg, ver, L, b = paths(game)
+    # native signatures of P/Invokes with float/struct arguments (recomp/xlat/pinvoke_typed.cpp)
+    run(os.path.join(HERE, "gen_pinvoke_abi.py"), game)
+    extra_translation = []
+    supplemental = os.path.join(g, "supplemental_functions.json")
+    if os.path.isfile(supplemental):
+        extra_dir = os.path.join(b, "recomp_extra")
+        run(os.path.join(HERE, "recomp", "arm64_recomp.py"), cfg["so"], supplemental, extra_dir,
+            "--extra-table", "--all-functions", os.path.join(g, "functions.json"), "--methods", os.path.join(g, "methods.json"),
+            "--native-resolvers", cfg["icall_resolver"], "--lsda", os.path.join(g, "lsda.json"),
+            "--wrapper-typeinfo", cfg["wrapper_typeinfo"])
+        extra_translation = ["--recomp", extra_dir, "--extra-function-table"]
     r = subprocess.run(["cmd", "/c", os.path.join(ROOT, "build.bat"), game, "--recomp", os.path.join(b, "recomp_gen"),
                         "--extra", os.path.join(b, "glue", "runtime_imports_gen.cpp"),
-                        "--extra", os.path.join(b, "glue", "bridges_gen.cpp"), "--recomp-jobs", "8"])
+                        "--extra", os.path.join(b, "glue", "bridges_gen.cpp"),
+                        "--extra", os.path.join(b, "glue", "pinvoke_abi_gen.cpp"), "--recomp-jobs", "8", *extra_translation])
     if r.returncode:
         raise SystemExit("build failed (build/%s/build.log)" % game)
 
@@ -206,11 +220,11 @@ USAGE = """usage: dur.bat COMANDO JOGO [ARQUIVO]
   tudo JOGO ARQUIVO   todos os passos acima, em ordem
   java JOGO           levantamento do Java Android que o C# do jogo chama (java_survey.md),
                       classificado contra o dex do APK original (depois de `all`)
-  jvm JOGO            camada de compatibilidade Android: JDK + código Java do APK (dex2jar) +
-                      framework Android; escreve run/JOGO/unityrecomp_java.cfg (depois de `dados`)
-  test-jni            testes automáticos da ponte AndroidJNI -> JVM (sem jogo)
-  isolar JOGO         dados do player (saves, PlayerPrefs) só dentro de run/JOGO, via lançador
-                      próprio que chama o UnityPlayer.dll oficial (--desfazer volta ao stub)"""
+  jvm JOGO            camada de compatibilidade Android: runtime Java 21 próprio do jogo +
+                      código Java do APK (dex2jar) + framework Android; escreve
+                      run/JOGO/unityrecomp_java.cfg (depois de `dados`). Sem esse arquivo o jogo
+                      nunca inicia a JVM
+  test-jni            testes automáticos da ponte AndroidJNI -> JVM (sem jogo)"""
 
 
 def main():
@@ -226,6 +240,13 @@ def main():
             raise SystemExit(USAGE)
         if not dur_setup.novo(game, sys.argv[3]):
             raise SystemExit("o jogo tem bloqueios (jogos/%s/verificacao.json)" % game)
+    # UnityRecomp: version-specific registration layout
+    # Set after extraction so subprocesses inherit the correct game version.
+    os.environ.pop('UNITYRECOMP_LAYOUT_UNITY', None)
+    unity_file = os.path.join(ROOT, 'jogos', game, 'unity.txt')
+    if os.path.isfile(unity_file):
+        with open(unity_file, encoding='utf-8-sig') as vf:
+            os.environ['UNITYRECOMP_LAYOUT_UNITY'] = vf.read().strip()
     if cmd in ("unity", "tudo"):
         dur_setup.unity(game)
     if cmd in ("localizar", "tudo"):
@@ -248,8 +269,6 @@ def main():
         run(os.path.join(HERE, "java_survey.py"), os.path.join(ROOT, "jogos", game))
     if cmd == "jvm":
         run(os.path.join(HERE, "java_runtime.py"), game, *sys.argv[3:])
-    if cmd == "isolar":
-        run(os.path.join(HERE, "isolation.py"), game, *sys.argv[3:])
 
 
 if __name__ == "__main__":

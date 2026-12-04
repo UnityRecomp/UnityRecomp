@@ -1,35 +1,51 @@
 # UnityRecomp
 
-Experimental static recompiler for Android ARM64 Unity IL2CPP games targeting Windows x64.
+**v0.1.0 · Experimental Release**
 
-The project translates eligible game code into C++ and builds it against the matching native Unity IL2CPP runtime. It is not an Android emulator.
+A static recompilation toolkit for Unity IL2CPP Android applications targeting native Windows x64 execution without an Android emulator.
 
-**Repository status:** experimental source release. Compatibility reports below refer to earlier local development tests; a clean build of this repository is not yet verified.
+UnityRecomp reads the ARM64 ELF and IL2CPP metadata, finds managed methods and runtime boundaries, then emits C++ for the guest code. MSVC and Clang compile the native runtime, translated code and ABI bridges into a Windows x64 GameAssembly.dll. The matching official Windows Unity player loads that DLL and locally adapted player data. ELF relocations, TLS, exceptions and native calls are handled by compatibility code. Apps that call Java can use JNI and an in-process OpenJDK JVM with an Android framework compatibility layer.
+
+Static recompilation translates the guest code before launch. The resulting application runs x64 machine code directly, with shims for behavior the translated code expects from Android.
+
+    APK / XAPK
+        ↓
+    Extraction
+        ↓
+    ELF and IL2CPP Analysis
+        ↓
+    ARM64 to C++ Translation
+        ↓
+    Native Windows x64 Compilation
+        ↓
+    Unity Windows Runtime + Compatibility Layer
+        ↓
+    Windows Application
+
+## Requirements and installation
+
+Use Windows x64, Python 3.12, Visual Studio 2022 or Build Tools with the x64 C++ workload and Windows SDK, MSYS2 UCRT64 with Clang and binutils, the Android NDK sysroot, OpenJDK 21, and components from the exact Unity release used by the input. Python packages are listed in [requirements.txt](requirements.txt). See [Setup](docs/SETUP.md) for paths, Java dependencies and Unity acquisition. Use an APK, XAPK or APKS you obtained lawfully and are authorized to use.
+
+Run these commands from the checkout in Command Prompt after configuring the native toolchain:
+
+~~~bat
+setup.bat
+dur.bat novo MyGame "D:\inputs\my-game.xapk"
+dur.bat unity MyGame
+dur.bat localizar MyGame
+dur.bat all MyGame
+dur.bat build MyGame
+dur.bat dados MyGame
+~~~
+
+For an app that needs Android Java, run `dur.bat java MyGame` to survey dependencies and `dur.bat jvm MyGame` after `dados` to prepare Java. The staged executable is `run\MyGame\MyGame.exe`. `dur.bat tudo MyGame INPUT` sequences extraction through data staging. The [command reference](docs/COMMANDS.md) covers the individual stages, local overrides and follow-up work when automatic analysis is incomplete.
 
 ## Compatibility
 
-| Game | Local development status |
-| --- | --- |
-| Among Us (2020) | Menus and Freeplay gameplay tested |
-| Heart Potion | Reported working in local tests |
-| Temple Run 2 | Partial startup; not fully playable |
+The code carries adaptations used with Among Us (2020), Heart Potion, Temple Run, UNO and Suspects: Mystery Mansion. UNO uses the independent [UNO variant](variants/uno/README.md). See [Compatibility](COMPATIBILITY.md) for historical results and known issues. This public snapshot has had static review only and awaits end-to-end validation. Support is limited to known Unity/metadata layouts, translated instructions and the Android APIs and plugin ABIs implemented by the host. Encrypted metadata and applications requiring anti-tamper support are outside the supported pipeline.
 
-## Intended build environment
+## Credits and licensing
 
-- Windows x64
-- Visual Studio 2022 Build Tools with C++ support
-- MSYS2 and Clang
-- Android NDK
-- Python 3 with `capstone` and `pyelftools`
-- Matching Unity runtime and tooling, obtained separately
-- JDK 21 for the experimental Java compatibility layer
+The translation and runtime approach builds on GoSRecomp. The Android resource bridge includes Robolectric ports. See [Third-party notices](THIRD_PARTY_NOTICES.md) for attribution and applicable licenses. The project owner has yet to designate an overall license for original UnityRecomp code. Bring your own authorized game and Unity inputs. See [release notes](CHANGELOG.md) and [security reporting](SECURITY.md).
 
-Once the source tree and necessary dependencies are available, the intended entry point is `dur.bat tudo GAME PATH_TO_APK_OR_XAPK`.
-
-## Scope and attribution
-
-This repository is intended to contain recompilation tooling, not game APKs, proprietary Unity binaries, or redistributed game assets. Use only software and assets you are authorized to use. Protected or unsupported metadata formats are not supported.
-
-The project builds on techniques and code from GoSRecomp and uses components derived from Robolectric. Preserve upstream copyright notices and applicable license terms. Upstream license texts are in `licenses/`. A complete dependency and licensing review is still pending.
-
-UnityRecomp is an independent experimental project and is not affiliated with Unity or the game developers.
+[Leia em português](README.pt-BR.md)

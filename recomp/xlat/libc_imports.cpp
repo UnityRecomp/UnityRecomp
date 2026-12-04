@@ -17,7 +17,12 @@
 #include "il2cpp-api.h"
 #include "mono/MonoPosixHelper.h"
 
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <psapi.h>
+
 #include "elf_image.h"
+#include "host_path.h"
 #include "native_adapter.h"
 #include "recomp_log.h"
 
@@ -56,6 +61,20 @@ namespace
     float Powf(float x, float y) { return std::pow(x, y); }
     float Fmodf(float x, float y) { return std::fmod(x, y); }
     float Sqrtf(float x) { return std::sqrt(x); }
+    // more pure libm (bionic signatures; int is 32-bit on both sides)
+    double Asin(double x) { return std::asin(x); }
+    double Sinh(double x) { return std::sinh(x); }
+    double Cosh(double x) { return std::cosh(x); }
+    double Tanh(double x) { return std::tanh(x); }
+    double Log2(double x) { return std::log2(x); }
+    double Logb(double x) { return std::logb(x); }
+    double Hypot(double x, double y) { return std::hypot(x, y); }
+    double Scalbn(double x, int32_t e) { return std::scalbn(x, e); }
+    void Sincos(double x, double* s, double* c) { *s = std::sin(x); *c = std::cos(x); }
+    float Acosf(float x) { return std::acos(x); }
+    float Logf(float x) { return std::log(x); }
+    float Ldexpf(float x, int32_t e) { return std::ldexp(x, e); }
+    void Sincosf(float x, float* s, float* c) { *s = std::sin(x); *c = std::cos(x); }
     void* Memcpy(void* d, const void* s, size_t n) { return memcpy(d, s, n); }
     void* Memmove(void* d, const void* s, size_t n) { return memmove(d, s, n); }
     void* Memset(void* d, int v, size_t n) { return memset(d, v, n); }
@@ -94,6 +113,98 @@ namespace
     void* Malloc(size_t n) { return malloc(n); }
     void Free(void* p) { free(p); }
 
+    // ---- stdio (FILE*) of native code compiled into the game -------------------------
+    // Streams are the host CRT's; the game only sees them as opaque pointers. A FILE*
+    // the host did not open (bionic's stdin/stdout/stderr, a stale pointer) is refused
+    // with EBADF and logged instead of reaching the CRT. Paths follow host_path.h.
+    // Linux /proc files have no Windows counterpart, except /proc/self/status, whose
+    // memory lines are the process's real figures (GetProcessMemoryInfo): VmRSS is the
+    // working set, VmHWM its peak. Fields Windows has no equivalent for are left out.
+    std::mutex g_filesLock;
+    std::unordered_set<FILE*> g_files;
+
+    bool KnownFile(FILE* f)
+    {
+        std::lock_guard<std::mutex> g(g_filesLock);
+        if (g_files.count(f))
+            return true;
+        static int reports = 0;
+        if (reports++ < 10)
+            recomp::Log("stdio: FILE* %p was not opened by the host (bionic stdio or a stale stream): EBADF", f);
+        t_errno = EBADF;
+        return false;
+    }
+
+    FILE* ProcSelfStatus()
+    {
+        PROCESS_MEMORY_COUNTERS_EX pmc{};
+        pmc.cb = sizeof pmc;
+        if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc))
+            return nullptr;
+        FILE* f = nullptr;
+        if (tmpfile_s(&f) != 0 || !f)
+            return nullptr;
+        fprintf(f, "Pid:\t%lu\nVmHWM:\t%llu kB\nVmRSS:\t%llu kB\n", GetCurrentProcessId(),
+                static_cast<unsigned long long>(pmc.PeakWorkingSetSize / 1024),
+                static_cast<unsigned long long>(pmc.WorkingSetSize / 1024));
+        rewind(f);
+        return f;
+    }
+
+    FILE* Fopen(const char* path, const char* mode)
+    {
+        if (!path || !mode)
+        {
+            t_errno = EINVAL;
+            return nullptr;
+        }
+        FILE* f = nullptr;
+        if (strcmp(path, "/proc/self/status") == 0)
+            f = ProcSelfStatus();
+        else if (strncmp(path, "/proc/", 6) == 0 || strncmp(path, "/sys/", 5) == 0)
+        {
+            static int reports = 0;
+            if (reports++ < 20)
+                recomp::Log("stdio: fopen(\"%s\"): Linux kernel file, not present on the Windows host (ENOENT)", path);
+            t_errno = ENOENT;
+            return nullptr;
+        }
+        else
+        {
+            std::string m(mode);
+            if (m.find('b') == std::string::npos)
+                m += 'b';  // POSIX has no text mode: no newline translation
+            if (fopen_s(&f, recomp::HostPath(path), m.c_str()) != 0)
+                f = nullptr;
+        }
+        if (!f)
+        {
+            t_errno = errno ? errno : ENOENT;
+            return nullptr;
+        }
+        std::lock_guard<std::mutex> g(g_filesLock);
+        g_files.insert(f);
+        return f;
+    }
+    int32_t Fclose(FILE* f)
+    {
+        if (!KnownFile(f))
+            return EOF;
+        {
+            std::lock_guard<std::mutex> g(g_filesLock);
+            g_files.erase(f);
+        }
+        return fclose(f);
+    }
+    char* Fgets(char* s, int32_t n, FILE* f) { return KnownFile(f) ? fgets(s, n, f) : nullptr; }
+    int32_t Feof(FILE* f) { return KnownFile(f) ? feof(f) : 0; }
+    size_t Fread(void* p, size_t size, size_t n, FILE* f) { return KnownFile(f) ? fread(p, size, n, f) : 0; }
+    size_t Fwrite(const void* p, size_t size, size_t n, FILE* f) { return KnownFile(f) ? fwrite(p, size, n, f) : 0; }
+    int32_t Fseek(FILE* f, int64_t off, int32_t whence) { return KnownFile(f) ? _fseeki64(f, off, whence) : -1; }  // long is 64-bit on Android
+    int64_t Ftell(FILE* f) { return KnownFile(f) ? _ftelli64(f) : -1; }
+    int32_t Fflush(FILE* f) { return f == nullptr ? fflush(nullptr) : KnownFile(f) ? fflush(f) : EOF; }
+    int32_t Ferror(FILE* f) { return KnownFile(f) ? ferror(f) : 1; }
+
     struct Entry
     {
         const char* name;
@@ -107,9 +218,16 @@ namespace
         { "_ZdaPv", N<&OperatorDelete> }, { "__errno", N<&GuestErrno> },
         { "__cxa_guard_acquire", N<&GuardAcquire> }, { "__cxa_guard_release", N<&GuardRelease> },
         { "__cxa_guard_abort", N<&GuardAbort> },
+        { "fopen", N<&Fopen> }, { "fclose", N<&Fclose> }, { "fgets", N<&Fgets> }, { "feof", N<&Feof> },
+        { "fread", N<&Fread> }, { "fwrite", N<&Fwrite> }, { "fseek", N<&Fseek> }, { "ftell", N<&Ftell> },
+        { "fflush", N<&Fflush> }, { "ferror", N<&Ferror> },
         { "sin", N<&Sin> }, { "cos", N<&Cos> }, { "tan", N<&Tan> }, { "acos", N<&Acos> }, { "atan", N<&Atan> },
         { "atan2", N<&Atan2> }, { "exp", N<&Exp> }, { "log", N<&Log_> }, { "log10", N<&Log10> }, { "pow", N<&Pow> },
         { "fmod", N<&Fmod> }, { "sqrt", N<&Sqrt> }, { "modf", N<&Modf> },
+        { "asin", N<&Asin> }, { "sinh", N<&Sinh> }, { "cosh", N<&Cosh> }, { "tanh", N<&Tanh> },
+        { "log2", N<&Log2> }, { "logb", N<&Logb> }, { "hypot", N<&Hypot> }, { "scalbn", N<&Scalbn> },
+        { "sincos", N<&Sincos> }, { "acosf", N<&Acosf> }, { "logf", N<&Logf> }, { "ldexpf", N<&Ldexpf> },
+        { "sincosf", N<&Sincosf> },
         { "sinf", N<&Sinf> }, { "cosf", N<&Cosf> }, { "tanf", N<&Tanf> }, { "atanf", N<&Atanf> },
         { "atan2f", N<&Atan2f> }, { "expf", N<&Expf> }, { "exp2f", N<&Exp2f> }, { "log10f", N<&Log10f> },
         { "powf", N<&Powf> }, { "fmodf", N<&Fmodf> }, { "sqrtf", N<&Sqrtf> },

@@ -293,6 +293,17 @@ def plugins(game, data_dir):
                   "" if not missing else "; FALTAM %d: %s" % (len(missing), " ".join(missing[:5]))))
 
 
+def launchers(run, game):
+    """Shortcuts for the player's screen options (Unity standalone command line).
+    The player remembers the last mode in the registry; these set it each run.
+    Alt+Enter also toggles full screen while playing."""
+    modes = {"Jogar - tela cheia.bat": "-screen-fullscreen 1 -window-mode borderless",
+             "Jogar - janela.bat": "-screen-fullscreen 0 -window-mode windowed -screen-width 1280 -screen-height 720"}
+    for name, args in modes.items():
+        with open(os.path.join(run, name), "w", encoding="ascii") as f:
+            f.write('@echo off\r\ncd /d "%%~dp0"\r\nstart "" "%s.exe" %s\r\n' % (game, args))
+
+
 # ---- dados -----------------------------------------------------------------------
 
 def dados(game, variation=None):
@@ -311,11 +322,7 @@ def dados(game, variation=None):
         os.makedirs(os.path.dirname(d), exist_ok=True)
         shutil.copy2(s, d)
 
-    isolated = os.path.exists(os.path.join(run, "unityrecomp_isolate.cfg"))
-    copy(os.path.join(var, "WindowsPlayer.exe"), os.path.join(run, game + (".unity-stub.exe" if isolated else ".exe")))
-    if isolated:  # keep the isolation launcher in front of the official player (dur.bat isolar)
-        import isolation
-        isolation.isolate(game)
+    copy(os.path.join(var, "WindowsPlayer.exe"), os.path.join(run, game + ".exe"))
     for f in os.listdir(var):
         if (f.lower().endswith((".dll", ".pdb")) or f.startswith("UnityCrashHandler")) and not f.startswith("WindowsPlayer"):
             copy(os.path.join(var, f), os.path.join(run, f))
@@ -343,15 +350,12 @@ def dados(game, variation=None):
     groups = {}
     for root, _, fs in os.walk(data):
         for f in fs:
-            m = re.match(r"(.+)\.split(\d+)$", f)
+            m = re.fullmatch(r"(.+)\.split\d+", f)
             if m:
-                groups.setdefault(os.path.join(root, m.group(1)), []).append((int(m.group(2)), os.path.join(root, f)))
+                groups.setdefault(os.path.join(root, m.group(1)), []).append(os.path.join(root, f))
     for target, parts in groups.items():
-        with open(target, "wb") as out:
-            for _, p in sorted(parts):
-                with open(p, "rb") as src:
-                    shutil.copyfileobj(src, out)
-        for _, p in parts:
+        unity_data.join_splits(parts, target, replace_existing=True)
+        for p in parts:
             os.remove(p)
     if groups:
         print("  juntados %d arquivos divididos (.splitN)" % len(groups))
@@ -390,6 +394,7 @@ def dados(game, variation=None):
             print("  %s: CRC e tamanho de %d bundles convertidos (originais conferidos com o CRC do catálogo)"
                   % (os.path.relpath(d, sa), k))
     plugins(game, data)
+    launchers(run, game)
     build = os.path.join(ROOT, "build", game)
     for f in ("GameAssembly.dll", "GameAssembly.pdb"):
         if os.path.exists(os.path.join(build, f)):

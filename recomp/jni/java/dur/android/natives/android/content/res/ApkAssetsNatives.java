@@ -17,10 +17,10 @@ import static org.robolectric.res.android.Util.ATRACE_NAME;
 
 import android.content.res.ApkAssets;
 import android.content.res.AssetManager;
+import android.content.res.loader.AssetsProvider;
 import java.io.FileDescriptor;
 import java.io.FileNotFoundException;
 import java.io.IOException;
-import org.robolectric.res.android.ApkAssetsCache;
 import org.robolectric.res.android.Asset;
 import org.robolectric.res.android.CppApkAssets;
 import org.robolectric.res.android.Registries;
@@ -59,19 +59,13 @@ public final class ApkAssetsNatives {
   //                         jboolean force_shared_lib, jboolean overlay) {
 
   public static long nativeLoad(
-      String path, boolean system, boolean forceSharedLib, boolean overlay) throws IOException {
-    if (path == null) {
+      String requestedPath, boolean system, boolean forceSharedLib, boolean overlay) throws IOException {
+    if (requestedPath == null) {
       return 0;
     }
     // the framework's resources: framework-res.apk on a device, android-all on the host
-    if (FRAMEWORK_APK_PATH.equals(path)) {
-      path = dur.android.natives.Addresses.frameworkJar();
-    }
-
-    long cachedApkAssetsPtr = ApkAssetsCache.get(path, system, android.os.Build.VERSION.SDK_INT);
-    if (cachedApkAssetsPtr != -1) {
-      return cachedApkAssetsPtr;
-    }
+    final String path = FRAMEWORK_APK_PATH.equals(requestedPath)
+        ? dur.android.natives.Addresses.frameworkJar() : requestedPath;
 
     return PerfStatsCollector.getInstance()
         .measure(
@@ -98,9 +92,7 @@ public final class ApkAssetsNatives {
                 String error_msg = String.format("Failed to load asset path %s", path);
                 throw new IOException(error_msg);
               }
-              long ptr = Registries.NATIVE_APK_ASSETS_REGISTRY.register(apk_assets);
-              ApkAssetsCache.put(path, system, android.os.Build.VERSION.SDK_INT, ptr);
-              return ptr;
+              return Registries.NATIVE_APK_ASSETS_REGISTRY.register(apk_assets);
             });
   }
 
@@ -108,8 +100,11 @@ public final class ApkAssetsNatives {
       int format,
       String javaPath,
       int flags,
-      Object assetsProvider)
+      AssetsProvider assetsProvider)
       throws IOException {
+    if (assetsProvider != null || (format != 0 && !(format == 1 && (flags & PROPERTY_OVERLAY) != 0))) {
+      throw new IOException("Unsupported resource container format: " + format);
+    }
     boolean system = (flags & PROPERTY_SYSTEM) == PROPERTY_SYSTEM;
     boolean overlay = (flags & PROPERTY_OVERLAY) == PROPERTY_OVERLAY;
     boolean forceSharedLib = (flags & PROPERTY_DYNAMIC) == PROPERTY_DYNAMIC;
@@ -179,6 +174,14 @@ public final class ApkAssetsNatives {
   public static String nativeGetAssetPath(long ptr) {
     CppApkAssets apk_assets = Registries.NATIVE_APK_ASSETS_REGISTRY.getNativeObject(ptr);
     return apk_assets.GetPath();
+  }
+
+  public static String nativeGetDebugName(long ptr) {
+    return nativeGetAssetPath(ptr);
+  }
+
+  public static void nativeDestroy(long ptr) {
+    Registries.NATIVE_APK_ASSETS_REGISTRY.unregister(ptr);
   }
 
   // static jlong NativeGetStringBlock(JNIEnv* /*env*/, jclass /*clazz*/, jlong ptr) {

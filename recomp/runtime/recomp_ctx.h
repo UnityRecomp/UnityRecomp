@@ -55,6 +55,7 @@ namespace recomp
 
     extern uint64_t g_imageBase;
     extern uint64_t g_imageSize;
+    uint64_t ActiveElfBase();
 
     // Calls a host function whose signature the runtime knows (an engine
     // icall); returns false when it does not. Set by the platform glue.
@@ -86,7 +87,11 @@ namespace recomp
         GuestTls() : slots{} { slots[5] = 0x2f8dd23e5c1a9b47ull; }
     };
     inline thread_local GuestTls t_guestTls;
-    inline uint64_t ThreadPointer() { return reinterpret_cast<uint64_t>(&t_guestTls.slots[0]); }
+    inline thread_local uint64_t t_elfThreadPointer = 0;
+    inline uint64_t ThreadPointer()
+    {
+        return t_elfThreadPointer ? t_elfThreadPointer : reinterpret_cast<uint64_t>(&t_guestTls.slots[0]);
+    }
 
 #if defined(__clang__) || defined(__GNUC__)
     // ldxr/stxr emulation (UnityRecomp): the exclusive monitor is the

@@ -11,6 +11,9 @@
 #include "jni_icalls.h"
 #include "jni_managed.h"
 #include "jvm_host.h"
+#if DUR_TYPED_ANDROID_JNI
+#include "native_adapter.h"
+#endif
 
 #include <cstdlib>
 #include <cstring>
@@ -568,16 +571,58 @@ namespace dur::jni
             return e && Need(e, reinterpret_cast<void*>(c), "UnregisterNatives(null)") ? e->UnregisterNatives(reinterpret_cast<jclass>(c)) : JNI_ERR;
         }
 
-        // ---- the icall table ------------------------------------------------------------
-        std::unordered_map<std::string, void*>& Table()
+        // ---- Unity 2019 / 2021 forms of the same icalls ------------------------------------
+        // Before Unity 2022 the call arguments arrive as a managed jvalue[] (UnityEngine.jvalue
+        // is the 8-byte JNI union) and To*Array takes a managed T[]; Unity 2022 passes pointers
+        // (Call*MethodUnsafe(..., jvalue*), To*Array(T*, int)). Same JNI calls behind both.
+        jvalue* ArgsOf(void* args) { return args ? static_cast<jvalue*>(managed::ArrayData(args)) : nullptr; }
+
+        template <class R, R (*F)(intptr_t, intptr_t, jvalue*)>
+        R WithArgsArray(intptr_t a, intptr_t b, void* args) { return F(a, b, ArgsOf(args)); }
+
+        template <class T, intptr_t (*F)(const T*, int32_t)>
+        intptr_t FromManagedArray(void* m)
         {
-            static std::unordered_map<std::string, void*> t;
-            if (!t.empty())
-                return t;
+            return m ? F(static_cast<const T*>(managed::ArrayData(m)), managed::ArrayLength(m)) : 0;
+        }
+
+        intptr_t ToObjectArrayManaged(void* m, intptr_t c)
+        {
+            return m ? ToObjectArray(static_cast<const intptr_t*>(managed::ArrayData(m)), managed::ArrayLength(m), c) : 0;
+        }
+
+        // ---- the icall table ------------------------------------------------------------
+        struct IcallBinding
+        {
+            void* entry;
+#if DUR_TYPED_ANDROID_JNI
+            recomp::Function invoke;
+#endif
+        };
+
+        template <auto Entry>
+        IcallBinding Binding()
+        {
+#if DUR_TYPED_ANDROID_JNI
+            return { reinterpret_cast<void*>(Entry), recomp::native::N<Entry> };
+#else
+            return { reinterpret_cast<void*>(Entry) };
+#endif
+        }
+
+        const std::unordered_map<std::string, IcallBinding>& Table()
+        {
+            static const auto table = []
+            {
+            std::unordered_map<std::string, IcallBinding> t;
             const std::string P = "UnityEngine.AndroidJNI::";
             const std::string II = "(System.IntPtr,System.IntPtr)", IIJ = "(System.IntPtr,System.IntPtr,UnityEngine.jvalue*)";
-            auto add = [&](const std::string& n, void* f) { t[P + n] = f; };
-#define F(fn) reinterpret_cast<void*>(&fn)
+            auto add = [&](const std::string& n, IcallBinding binding) { t.emplace(P + n, binding); };
+#define F(fn) Binding<&fn>()
+#if DUR_TYPED_ANDROID_JNI
+            t.emplace("UnityEngine.AndroidJNIHelper::CreateJavaProxy(UnityEngine.AndroidJavaProxy)",
+                      F(CreateLegacyProxy));
+#endif
             add("GetVersion()", F(GetVersion));
             add("GetJavaVM()", F(GetJavaVM));
             add("AttachCurrentThread()", F(AttachCurrentThread));
@@ -652,6 +697,16 @@ namespace dur::jni
             add("RegisterNativesSet(System.IntPtr,System.Int32,System.String,System.String,System.IntPtr)", F(RegisterNativesSet));
             add("RegisterNativesAndFree(System.IntPtr,System.IntPtr,System.Int32)", F(RegisterNativesAndFree));
             add("UnregisterNatives(System.IntPtr)", F(UnregisterNatives));
+            // Unity 2019 / 2021 (managed arrays instead of pointers)
+            const std::string IIA = "(System.IntPtr,System.IntPtr,UnityEngine.jvalue[])";
+            add("NewObject" + IIA, F((WithArgsArray<intptr_t, &NewObjectA>)));
+            add("CallObjectMethod" + IIA, F((WithArgsArray<intptr_t, &CallObjectMethodUnsafe>)));
+            add("CallStaticObjectMethod" + IIA, F((WithArgsArray<intptr_t, &CallStaticObjectMethodUnsafe>)));
+            add("CallStringMethod" + IIA, F((WithArgsArray<void*, &CallStringMethodUnsafe>)));
+            add("CallStaticStringMethod" + IIA, F((WithArgsArray<void*, &CallStaticStringMethodUnsafe>)));
+            add("CallVoidMethod" + IIA, F((WithArgsArray<void, &CallVoidMethodUnsafe>)));
+            add("CallStaticVoidMethod" + IIA, F((WithArgsArray<void, &CallStaticVoidMethodUnsafe>)));
+            add("ToObjectArray(System.IntPtr[],System.IntPtr)", F(ToObjectArrayManaged));
 #define DUR_PRIM_TABLE(U, J, jt, ct, cs, el)                                                   \
     add("Call" #U "MethodUnsafe" + IIJ, F(Call##U##MethodUnsafe));                             \
     add("CallStatic" #U "MethodUnsafe" + IIJ, F(CallStatic##U##MethodUnsafe));                 \
@@ -663,24 +718,49 @@ namespace dur::jni
     add("Get" #U "ArrayElement(System.IntPtr,System.Int32)", F(Get##U##ArrayElement));         \
     add("Set" #U "ArrayElement(System.IntPtr,System.Int32," cs ")", F(Set##U##ArrayElement));  \
     add("From" #U "Array(System.IntPtr)", F(From##U##Array));                                  \
-    add("To" #U "Array(" cs "*,System.Int32)", F(To##U##ArrayPtr));
+    add("To" #U "Array(" cs "*,System.Int32)", F(To##U##ArrayPtr));                             add("Call" #U "Method" + IIA, F((WithArgsArray<ct, &Call##U##MethodUnsafe>)));                add("CallStatic" #U "Method" + IIA, F((WithArgsArray<ct, &CallStatic##U##MethodUnsafe>)));     add("To" #U "Array(" cs "[])", F((FromManagedArray<ct, &To##U##ArrayPtr>)));
             DUR_PRIMS(DUR_PRIM_TABLE)
+#undef DUR_PRIM_TABLE
 #undef F
             return t;
+            }();
+            return table;
         }
     }
 
     void* IcallFor(const char* name)
     {
-        if (!name || strncmp(name, "UnityEngine.AndroidJNI::", 24) != 0 || !Configured())
+        if (!name || (strncmp(name, "UnityEngine.AndroidJNI::", 24) != 0
+#if DUR_TYPED_ANDROID_JNI
+            && strcmp(name, "UnityEngine.AndroidJNIHelper::CreateJavaProxy(UnityEngine.AndroidJavaProxy)") != 0
+#endif
+            ) || !Configured())
             return nullptr;
         auto& t = Table();
         auto it = t.find(name);
         if (it == t.end())
             return nullptr;
         // the VM starts here, on the first AndroidJNI icall the game resolves
-        return Vm() ? it->second : nullptr;
+        return Vm() ? it->second.entry : nullptr;
     }
 
     size_t IcallCount() { return Table().size(); }
+
+#if DUR_TYPED_ANDROID_JNI
+    bool TryCallIcall(recomp::Ctx& context, uint64_t target)
+    {
+        static const auto byAddress = []
+        {
+            std::unordered_map<uint64_t, recomp::Function> handlers;
+            for (const auto& entry : Table())
+                handlers.emplace(reinterpret_cast<uint64_t>(entry.second.entry), entry.second.invoke);
+            return handlers;
+        }();
+        auto handler = byAddress.find(target);
+        if (handler == byAddress.end())
+            return false;
+        handler->second(context);
+        return true;
+    }
+#endif
 }

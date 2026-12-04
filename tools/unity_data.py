@@ -8,6 +8,10 @@ usage: python -I unity_data.py unpack data.unity3d OUT
        python -I unity_data.py target OUT/* --to 19
 """
 import argparse, lzma, os, struct, sys
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+from tempfile import NamedTemporaryFile
 
 
 # ---- LZ4 block format (pure Python, no dependency) ---------------------------
@@ -26,11 +30,17 @@ def lz4_block_decompress(src, size):
                 lit += b
                 if b != 255:
                     break
+        if i + lit > n or len(dst) + lit > size:
+            raise ValueError("LZ4 literal exceeds block")
         dst += src[i:i + lit]
         i += lit
         if i >= n:
             break
+        if i + 2 > n:
+            raise ValueError("Truncated LZ4 offset")
         off = src[i] | (src[i + 1] << 8)
+        if not 0 < off <= len(dst):
+            raise ValueError("Invalid LZ4 match offset")
         i += 2
         ml = token & 15
         if ml == 15:
@@ -41,6 +51,8 @@ def lz4_block_decompress(src, size):
                 if b != 255:
                     break
         ml += 4
+        if len(dst) + ml > size:
+            raise ValueError("LZ4 match exceeds block")
         start = len(dst) - off
         if off >= ml:
             dst += dst[start:start + ml]
@@ -54,6 +66,8 @@ def lz4_block_decompress(src, size):
 
 def decompress(data, kind, size):
     if kind == 0:
+        if len(data) != size:
+            raise ValueError("Uncompressed block size mismatch")
         return data
     if kind == 1:
         props, dict_size = data[0], struct.unpack_from("<I", data, 1)[0]
@@ -61,7 +75,10 @@ def decompress(data, kind, size):
         lp, pb = rem % 5, rem // 5
         dec = lzma.LZMADecompressor(lzma.FORMAT_RAW, filters=[{"id": lzma.FILTER_LZMA1, "dict_size": dict_size,
                                                                "lc": lc, "lp": lp, "pb": pb}])
-        return dec.decompress(data[5:], size)
+        result = dec.decompress(data[5:], size + 1)
+        if len(result) != size:
+            raise ValueError("LZMA block size mismatch")
+        return result
     if kind in (2, 3):
         return lz4_block_decompress(data, size)
     raise ValueError("compression %d" % kind)
@@ -87,6 +104,8 @@ def parse_bundle(d):
     p += 20
     if fmt >= 7:
         p = (p + 15) & ~15
+    if total != len(d) or not 0 < csize <= total - p:
+        raise ValueError("UnityFS header size mismatch")
     if flags & 0x80:
         info_raw = d[len(d) - csize:]
         data_start = p
@@ -95,10 +114,13 @@ def parse_bundle(d):
         data_start = p + csize
     if flags & 0x200:
         data_start = (data_start + 15) & ~15
+    data_end = len(d) - csize if flags & 0x80 else len(d)
     info = decompress(info_raw, flags & 0x3F, usize)
     q = 16
     nblocks = struct.unpack_from(">i", info, q)[0]
     q += 4
+    if not 0 <= nblocks <= (len(info) - q) // 10:
+        raise ValueError("UnityFS block directory is out of bounds")
     blocks = []
     for _ in range(nblocks):
         u, c, f = struct.unpack_from(">IIH", info, q)
@@ -106,29 +128,55 @@ def parse_bundle(d):
         blocks.append((u, c, f))
     nnodes = struct.unpack_from(">i", info, q)[0]
     q += 4
+    if not 0 <= nnodes <= (len(info) - q) // 21:
+        raise ValueError("UnityFS node directory is out of bounds")
     nodes = []
+    names = set()
+    stream_size = sum(u for u, _, _ in blocks)
     for _ in range(nnodes):
         off, size, f = struct.unpack_from(">qqI", info, q)
         q += 20
         name, q = cstr(info, q)
+        path = PurePosixPath(name.replace("\\", "/"))
+        if (path.is_absolute() or not path.parts or ".." in path.parts or
+                any(re.search(r'[<>:"|?*\x00-\x1f]', part) or part.endswith((" ", ".")) or
+                    re.fullmatch(r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³]",
+                                 part.partition(".")[0].rstrip().upper()) for part in path.parts)):
+            raise ValueError("Unsafe UnityFS node name")
+        normalized = path.as_posix().casefold()
+        if normalized in names or not 0 <= off <= off + size <= stream_size:
+            raise ValueError("Invalid or duplicate UnityFS node")
+        names.add(normalized)
         nodes.append((off, size, f, name))
     stream = bytearray()
     p = data_start
     for u, c, f in blocks:
+        if p + c > data_end:
+            raise ValueError("UnityFS block crosses the packed data boundary")
         stream += decompress(d[p:p + c], f & 0x3F, u)
         p += c
     return fmt, player_ver, engine_ver, flags, nodes, stream, nblocks
 
 
 def unpack(bundle, out):
-    fmt, _, engine_ver, _, nodes, stream, nblocks = parse_bundle(open(bundle, "rb").read())
+    fmt, _, engine_ver, _, nodes, stream, nblocks = parse_bundle(Path(bundle).read_bytes())
     print("UnityFS v%d, engine %s, %d blocks, %d files" % (fmt, engine_ver, nblocks, len(nodes)))
-    os.makedirs(out, exist_ok=True)
+    root = Path(out).resolve()
+    root.mkdir(parents=True, exist_ok=True)
     for off, size, f, name in nodes:
-        target = os.path.join(out, *[x for x in name.replace("\\", "/").split("/") if x not in ("", ".", "..")])
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        with open(target, "wb") as w:
-            w.write(stream[off:off + size])
+        target = root / name.replace("\\", "/")
+        if not target.resolve().is_relative_to(root):
+            raise ValueError("UnityFS node escapes the output directory")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=target.parent, delete=False) as temporary:
+            staged = Path(temporary.name)
+            try:
+                temporary.write(memoryview(stream)[off:off + size])
+                temporary.close()
+                os.replace(staged, target)
+            finally:
+                temporary.close()
+                staged.unlink(missing_ok=True)
         print("  %-40s %10d" % (name, size))
     return [n[3] for n in nodes]
 
@@ -137,7 +185,7 @@ def retarget_bundle(src, dst, to, block=0x20000):
     """Copies a UnityFS bundle with the build target of its serialized files
     rewritten to `to`; the copy is written uncompressed (same files, same
     order, same offsets). Returns the number of retargeted files."""
-    fmt, player_ver, engine_ver, flags, nodes, stream, _ = parse_bundle(open(src, "rb").read())
+    fmt, player_ver, engine_ver, flags, nodes, stream, _ = parse_bundle(Path(src).read_bytes())
     changed = 0
     for off, size, f, name in nodes:
         part = bytes(stream[off:off + size])
@@ -180,32 +228,43 @@ def retarget_bundle(src, dst, to, block=0x20000):
 
 # ---- serialized files ------------------------------------------------------------
 
-def serialized_header(d):
+def serialized_header(d, file_length=None):
     """Returns (version, endian, meta_start) or None when d is not a serialized file."""
-    if len(d) < 48:
+    if len(d) < 20:
         return None
+    actual_length = len(d) if file_length is None else file_length
     meta_size, file_size, version, data_off = struct.unpack_from(">IIII", d, 0)
     if version < 9 or version > 30:
         return None
     endian = d[16]
     p = 20
-    if version >= 22:
-        meta_size, file_size, data_off = struct.unpack_from(">Iqq", d, 20)
-        p = 48
-        if file_size != len(d):
-            return None
-    elif file_size != len(d):
+    if endian not in (0, 1):
         return None
-    return version, endian, p
+    if version >= 22:
+        if len(d) < 48:
+            return None
+        meta_size, file_size, data_off = struct.unpack_from(">IQQ", d, 20)
+        p = 48
+    limit = p + meta_size
+    if file_size != actual_length or not p + 5 <= limit <= data_off <= file_size:
+        return None
+    return version, endian, p, limit
 
 
-def target_offset(d):
-    h = serialized_header(d)
+def target_offset(d, file_length=None):
+    h = serialized_header(d, file_length)
     if not h:
         return None
-    version, endian, p = h
-    ver_end = d.index(b"\0", p)
-    unity_version = d[p:ver_end].decode("ascii", "replace")
+    version, endian, p, limit = h
+    ver_end = d.find(b"\0", p, min(limit, p + 128))
+    if ver_end < p or ver_end + 5 > min(limit, len(d)):
+        return None
+    try:
+        unity_version = d[p:ver_end].decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    if not re.fullmatch(r"\d+\.\d+\.\d+[^\s]*", unity_version):
+        return None
     return unity_version, version, endian, ver_end + 1
 
 
@@ -213,8 +272,9 @@ def info(paths):
     for path in paths:
         if os.path.isdir(path):
             continue
-        d = open(path, "rb").read()
-        t = target_offset(d)
+        with open(path, "rb") as asset:
+            d = asset.read(180)
+            t = target_offset(d, os.fstat(asset.fileno()).st_size)
         if not t:
             print("%-50s (not a serialized file)" % os.path.basename(path))
             continue
@@ -228,18 +288,58 @@ def retarget(paths, to):
     for path in paths:
         if os.path.isdir(path):
             continue
-        d = bytearray(open(path, "rb").read())
-        t = target_offset(bytes(d))
-        if not t:
-            continue
-        uv, version, endian, off = t
-        fmt = "<i" if endian == 0 else ">i"
-        old = struct.unpack_from(fmt, d, off)[0]
-        if old == to:
-            continue
-        struct.pack_into(fmt, d, off, to)
-        open(path, "wb").write(d)
-        print("%-50s build target %d -> %d" % (os.path.basename(path), old, to))
+        with open(path, "r+b") as asset:
+            header = asset.read(180)
+            t = target_offset(header, os.fstat(asset.fileno()).st_size)
+            if not t:
+                continue
+            _, _, endian, off = t
+            fmt = "<i" if endian == 0 else ">i"
+            old = struct.unpack_from(fmt, header, off)[0]
+            if old == to:
+                continue
+            asset.seek(off)
+            asset.write(struct.pack(fmt, to))
+            print("%-50s build target %d -> %d" % (os.path.basename(path), old, to))
+
+
+def join_splits(parts, destination, *, replace_existing=False):
+    """Stream a complete split group into the destination. Sources stay untouched."""
+    destination = Path(destination).resolve()
+    indexed = {}
+    source_base = None
+    for path in map(Path, parts):
+        path = path.resolve(strict=True)
+        match = re.fullmatch(r"(.+)\.split(\d+)", path.name)
+        if not match:
+            raise ValueError(f"Invalid split part: {path}")
+        base = path.with_name(match[1])
+        index = int(match[2])
+        if (source_base is not None and source_base != base) or index in indexed or path == destination:
+            raise ValueError("Mixed, duplicate or aliased split parts")
+        source_base = base
+        indexed[index] = path
+    if not indexed or sorted(indexed) != list(range(len(indexed))):
+        raise ValueError("Split parts must form a contiguous sequence starting at .split0")
+    if destination.exists() and not replace_existing:
+        raise FileExistsError(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=destination.parent, delete=False) as tmp:
+        name = Path(tmp.name)
+        try:
+            for index in range(len(indexed)):
+                with indexed[index].open("rb") as part:
+                    shutil.copyfileobj(part, tmp, 1 << 20)
+            tmp.close()
+            if replace_existing:
+                os.replace(name, destination)
+            else:
+                # Publish without overwriting a destination created during the copy.
+                os.link(name, destination)
+        finally:
+            tmp.close()
+            name.unlink(missing_ok=True)
+    return destination
 
 
 def bundle_crc(path):
@@ -329,11 +429,24 @@ def main():
     t.add_argument("--to", type=int, default=19)
     i = sub.add_parser("info")
     i.add_argument("files", nargs="+")
+    join = sub.add_parser("join")
+    join.add_argument("output")
+    join.add_argument("parts", nargs="+")
+    bundle = sub.add_parser("target-bundle")
+    bundle.add_argument("input")
+    bundle.add_argument("output")
+    bundle.add_argument("--to", type=int, default=19)
     a = ap.parse_args()
     if a.cmd == "unpack":
         unpack(a.bundle, a.out)
     elif a.cmd == "target":
         retarget(a.files, a.to)
+    elif a.cmd == "join":
+        print(join_splits(a.parts, a.output))
+    elif a.cmd == "target-bundle":
+        if Path(a.input).resolve() == Path(a.output).resolve():
+            ap.error("target-bundle requires a separate output file")
+        print(f"{retarget_bundle(a.input, a.output, a.to)} serialized nodes retargeted")
     else:
         info(a.files)
 

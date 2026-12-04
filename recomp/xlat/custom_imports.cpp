@@ -12,12 +12,17 @@
 #include "il2cpp-pinvoke-support.h"
 #include "vm/InternalCalls.h"
 #include "vm/PlatformInvoke.h"
+#include "icalls/mscorlib/System.IO/MonoIO.h"
 #include "utils/StringUtils.h"
 #if DUR_HAVE_JNI
 #include "jni_icalls.h"
-namespace dur::jni { bool ConfigureForGame(); }
+namespace dur::jni
+{
+    bool ConfigureForGame();
+    void* ApplicationIcallFor(const char* name);
+    void* FirebaseAnalyticsPInvoke(const char* module, size_t moduleLength, const char* name, size_t nameLength);
+}
 #endif
-#include "icalls/mscorlib/System.IO/MonoIO.h"
 #if DUR_METADATA_VERSION >= 27
 #include "metadata/GenericMethod.h"
 #endif
@@ -30,6 +35,7 @@ namespace dur::jni { bool ConfigureForGame(); }
 #include "recomp_log.h"
 #include "native_adapter.h"
 #include "host_path.h"
+#include "pc_input.h"
 
 namespace recomp::custom
 {
@@ -51,6 +57,14 @@ namespace recomp::custom
     void ResolvePInvoke(Ctx& c)
     {
         const auto* g = reinterpret_cast<const GuestPInvokeArguments*>(c.x[0]);
+#if DUR_HAVE_JNI
+        if (auto p = dur::jni::FirebaseAnalyticsPInvoke(g->module, g->moduleLength, g->entryPoint, g->entryPointLength))
+        {
+            Log("P/Invoke: %.*s routed to the Firebase Android SDK", int(g->entryPointLength), g->entryPoint);
+            c.x[0] = reinterpret_cast<uint64_t>(p);
+            return;
+        }
+#endif
         std::wstring module;
         if (g->moduleLength)
         {
@@ -100,6 +114,13 @@ namespace recomp::custom
     // state. Real touches, when present, pass through untouched.
     namespace touch
     {
+        bool IsInPlaceEditingAllowed()
+        {
+            // Windows delivers desktop keyboard and IME events to the Unity
+            // input field directly.
+            return true;
+        }
+
         struct Vector2 { float x, y; };
         struct Vector3 { float x, y, z; };
         struct Touch  // UnityEngine.Touch (2019.4)
@@ -160,7 +181,9 @@ namespace recomp::custom
             if (n > 0)
                 return n;
             Update();
-            return g_active ? 1 : 0;
+            pc::Tick();
+            pc::Swipe swipe{};
+            return g_active || (pc::Enabled() && pc::GetSwipe(swipe)) ? 1 : 0;
         }
 
         void Get(int32_t index, Touch* t)
@@ -171,6 +194,7 @@ namespace recomp::custom
                 return;
             }
             Update();
+            pc::Tick();
             memset(t, 0, sizeof *t);
             t->fingerId = 0;
             t->position = t->rawPosition = g_pos;
@@ -180,9 +204,18 @@ namespace recomp::custom
             t->phase = g_phase;
             t->type = 0;  // Direct
             t->pressure = t->maximumPossiblePressure = 1.0f;
+            pc::Swipe swipe{};
+            if (!g_active && pc::Enabled() && pc::GetSwipe(swipe))
+            {
+                t->fingerId = 1;
+                t->position = t->rawPosition = { swipe.x, swipe.y };
+                t->positionDelta = { swipe.dx, swipe.dy };
+                t->phase = swipe.phase;
+            }
         }
     }
 
+    // il2cpp_codegen_resolve_icall, with the touch adapter above.
     // DUR_TRACE_JNI=1: what the game asks of Java, by name. Wraps the player's
     // AndroidJNI icalls that take class/member names; results are passed through
     // unchanged (on Windows the player's JNI has no Java VM behind it).
@@ -249,6 +282,19 @@ namespace recomp::custom
     void ResolveIcall(Ctx& c)
     {
         const char* name = reinterpret_cast<const char*>(c.x[0]);
+        if (auto replacement = pc::Icall(name))
+        {
+            c.x[0] = reinterpret_cast<uint64_t>(replacement);
+            return;
+        }
+#ifdef _WIN32
+        if (name && std::strcmp(name, "UnityEngine.TouchScreenKeyboard::IsInPlaceEditingAllowed()") == 0 &&
+            !il2cpp::vm::InternalCalls::Resolve(name))
+        {
+            c.x[0] = reinterpret_cast<uint64_t>(&touch::IsInPlaceEditingAllowed);
+            return;
+        }
+#endif
         // Opt-in diagnostics only. Log before the resolver as it may throw.
         static const bool traceJava = [] {
             const char* value = std::getenv("DUR_TRACE_JNI");
@@ -273,6 +319,10 @@ namespace recomp::custom
                 p = reinterpret_cast<Il2CppMethodPointer>(jni);
                 java = false;  // the bridge traces by itself (DUR_TRACE_JNI)
             }
+        // UnityEngine.Application facts the Android player takes from the app's package
+        if (name)
+            if (void* app = dur::jni::ApplicationIcallFor(name))
+                p = reinterpret_cast<Il2CppMethodPointer>(app);
 #endif
         if (java)
         {
@@ -453,4 +503,29 @@ namespace recomp::custom
     }
 
     void GetTimeZoneData(Ctx& c) { recomp::native::N<&WindowsTimeZoneData>(c); }
+}
+
+// il2cpp::vm::RaiseExceptionForNotFoundInterface (vm/ClassInlines.cpp): file
+// static, so the native libil2cpp has no address for it. Reached from the
+// translated interface lookup (ClassInlines::GetInterfaceInvokeDataFromVTable)
+// when a class does not implement the interface: the same message and the
+// same MethodAccessException as the source, through the public API.
+#include "vm/Type.h"
+#include "vm/Method.h"
+#include "vm/Exception.h"
+
+namespace recomp::custom
+{
+    void RaiseExceptionForNotFoundInterface(Ctx& c)
+    {
+        const auto* klass = reinterpret_cast<const Il2CppClass*>(c.x[0]);
+        const auto* itf = reinterpret_cast<const Il2CppClass*>(c.x[1]);
+        const auto slot = static_cast<Il2CppMethodSlot>(c.x[2] & 0xFFFF);
+        SetGuestStackPointer(c.sp);
+        std::string message = "Attempt to access method '" +
+            il2cpp::vm::Type::GetName(&itf->byval_arg, IL2CPP_TYPE_NAME_FORMAT_IL) + "." +
+            il2cpp::vm::Method::GetName(itf->methods[slot]) + "' on type '" +
+            il2cpp::vm::Type::GetName(&klass->byval_arg, IL2CPP_TYPE_NAME_FORMAT_IL) + "' failed.";
+        il2cpp::vm::Exception::Raise(il2cpp::vm::Exception::GetMethodAccessException(message.c_str()));
+    }
 }

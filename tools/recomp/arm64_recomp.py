@@ -8,7 +8,7 @@
 #
 # usage: python -I arm64_recomp.py <libil2cpp.so> <table.json> <out_dir>
 #            [--split N] [--methods methods.json] [--lsda lsda.json] ...
-import sys, json, argparse, collections, os, re
+import sys, json, argparse, collections, os, re, hashlib
 import capstone
 from capstone import arm64 as A
 
@@ -1136,7 +1136,7 @@ def vas_count(vas):
     return counts[vas]
 
 
-def protect(body, site, wrapper_typeinfo):
+def protect(body, site, wrapper_typeinfo, module_cxx_eh=False):
     """Wraps a call in try/catch that enters the original landing pad."""
     lp = f"goto L_{site['landing_pad']:x};"
     wrapper_sel = next((x["selector"] for x in site["catches"] if x["type"] == wrapper_typeinfo), None)
@@ -1158,9 +1158,22 @@ def protect(body, site, wrapper_typeinfo):
     restore = "cs_.Restore(c); "
     on_wrapper = on_wrapper if on_wrapper == "throw;" else restore + on_wrapper
     on_other = on_other if on_other == "throw;" else restore + on_other
-    return ["{ CalleeSaved cs_(c); try { " + " ".join(body) + " }",
-            f"catch (const Il2CppExceptionWrapper& e) {{ (void)e; {on_wrapper} }}",
-            f"catch (...) {{ {on_other} }} }}"]
+    lines = ["{ CalleeSaved cs_(c); try { " + " ".join(body) + " }"]
+    if module_cxx_eh:
+        lines.append("catch (const TranslatedCppException& e) {")
+        for item in site["catches"]:
+            rtti = item["rtti"]
+            condition = (f"if (e.rtti == TranslatedRtti({rtti['address']:#x}, {str(rtti['indirect']).lower()})) "
+                         if rtti else "")
+            lines.append(f"{condition}{{ {restore}LandingTranslatedCatch(c, e, {item['selector']}); {lp} }}")
+            if rtti is None:
+                break
+        else:
+            lines.append(f"{restore}LandingCleanup(c); {lp}" if site["cleanup"] else "throw;")
+        lines.append("}")
+    lines.extend((f"catch (const Il2CppExceptionWrapper& e) {{ (void)e; {on_wrapper} }}",
+                  f"catch (...) {{ {on_other} }} }}"))
+    return lines
 
 
 def signature_keys(em, signature):
@@ -1428,7 +1441,7 @@ def translate_function(em, code, gva, func):
         if sites and ins.mnemonic in ("bl", "blr"):
             site = next((x for x in sites if x["start"] <= ins.address < x["end"]), None)
             if site and start <= site["landing_pad"] < end:
-                body = protect(body, site, em.wrapper_typeinfo)
+                body = protect(body, site, em.wrapper_typeinfo, em.module_cxx_eh)
         lines.append((ins.address, ins, body))
     if func["has_br"]:
         targets.update(a for a, _, _ in lines)
@@ -1454,29 +1467,37 @@ BRANCHY = {"b", "b.eq", "b.ne", "b.hs", "b.lo", "b.mi", "b.pl", "b.vs", "b.vc", 
            "cbz", "cbnz", "tbz", "tbnz"}
 
 
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
 class KeepIfSame:
-    """Writes a file only when its content changes, so the build's
-    timestamp cache recompiles only the translation units that differ."""
+    """Stream the output and replace the original only when bytes differ."""
 
     def __init__(self, path):
-        import io
-        self.path, self.buf = path, io.StringIO()
+        self.path = Path(path)
 
     def __enter__(self):
-        return self.buf
+        self.output = NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent,
+                                         prefix=self.path.name + ".", delete=False)
+        return self.output
 
-    def __exit__(self, *exc):
-        if exc[0]:
-            return False
-        new = self.buf.getvalue()
+    def __exit__(self, error, *_):
+        self.output.close()
+        temp = Path(self.output.name)
         try:
-            if open(self.path, encoding="utf-8").read() == new:
-                return False
-        except OSError:
-            pass
-        with open(self.path, "w", encoding="utf-8") as f:
-            f.write(new)
-        return False
+            if error is not None:
+                return
+            if self.path.exists() and self.path.stat().st_size == temp.stat().st_size:
+                with self.path.open("rb") as original, temp.open("rb") as new:
+                    for chunk in iter(lambda: new.read(1 << 20), b""):
+                        if original.read(len(chunk)) != chunk:
+                            break
+                    else:
+                        return
+            os.replace(temp, self.path)
+        finally:
+            if temp.exists():
+                temp.unlink()
 
 
 def main():
@@ -1495,7 +1516,15 @@ def main():
     ap.add_argument("--hook", action="append", default=[],
                     help="addr=symbol: f_<addr> calls native recomp::symbol(Ctx&) first, which calls f_<addr>_orig")
     ap.add_argument("--extra-table", action="store_true")
+    ap.add_argument("--module-tag", help="C++ namespace for an ELF module in a shared runtime")
+    ap.add_argument("--module-cxx-eh", action="store_true", help="Use relocated Itanium RTTI for guest C++ catches")
     args = ap.parse_args()
+    if args.module_cxx_eh and not (args.module_tag and args.lsda):
+        ap.error("--module-cxx-eh requires --module-tag and --lsda")
+    if args.module_tag and (not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", args.module_tag)
+                            or args.extra_table or args.methods or args.override or args.hook):
+        ap.error("--module-tag requires a namespace identifier and a standalone ELF translation")
+    namespace = f"recomp::elf_module_{args.module_tag}" if args.module_tag else "recomp"
 
     img = Image(args.binary)
     seg = next(sg for sg in img.elf.iter_segments() if sg["p_type"] == "PT_LOAD" and sg["p_flags"] & 1)
@@ -1523,6 +1552,7 @@ def main():
         em.icall_resolver = resolvers[0] if resolvers else None
     em.image = img
     em.lsda = json.load(open(args.lsda))["functions"] if args.lsda else {}
+    em.module_cxx_eh = args.module_cxx_eh
     em.wrapper_typeinfo = int(args.wrapper_typeinfo, 16)
     em.erratum = {}
     em.erratum_folded = 0
@@ -1544,7 +1574,8 @@ def main():
     clean = 0
     for n, chunk in enumerate(chunks):
         with KeepIfSame(os.path.join(args.out_dir, f"recomp_{n:03d}.cpp")) as out:
-            out.write('#include "recomp_ctx.h"\n#include "recomp_bridge.h"\n#include "recomp_eh.h"\n#include "recomp_simd.h"\n#include "recomp_decls.h"\n\nnamespace recomp\n{\n')
+            out.write('#include "recomp_ctx.h"\n#include "recomp_bridge.h"\n#include "recomp_eh.h"\n#include "recomp_simd.h"\n#include "recomp_decls.h"\n\n')
+            out.write(f'namespace {namespace}\n{{\n')
             for f in chunk:
                 if f["start"] in overrides:
                     sym = overrides[f["start"]]
@@ -1560,15 +1591,26 @@ def main():
                     i = next(k for k, l in enumerate(lines) if l.startswith(head))
                     lines[i] = lines[i].replace(head, f"void {name}_orig(Ctx& c)", 1)
                     out.write(f"void {sym}(Ctx& c);\n// {f['name']} (native hook)\nvoid {name}(Ctx& c)\n{{\n    {sym}(c);\n}}\n\n")
-                out.write("\n".join(lines) + "\n\n")
+                body = "\n".join(lines)
+                if args.module_tag:
+                    body = re.sub(r"\bg_imageBase\b", "ActiveElfBase()", body)
+                out.write(body + "\n\n")
             out.write("}\n")
-    with open(os.path.join(args.out_dir, "recomp_decls.h"), "w") as out:
-        out.write('#pragma once\n#include "recomp_ctx.h"\n\nnamespace recomp\n{\n')
+    with KeepIfSame(os.path.join(args.out_dir, "recomp_decls.h")) as out:
+        out.write('#pragma once\n#include "recomp_ctx.h"\n\n')
+        if args.module_tag:
+            out.write('#include "elf_image.h"\n\n')
+        out.write(f'namespace {namespace}\n{{\n')
+        if args.module_tag:
+            out.write('extern const FunctionEntry kFunctionTable[];\nextern const size_t kFunctionCount;\n')
+            digest = ', '.join(str(byte) for byte in hashlib.sha256(img.raw).digest())
+            out.write(f'inline constexpr ElfImage::Sha256 kImageSha256 = {{{digest}}};\n')
         for f in selected:
             out.write(f"void f_{f['start']:x}(Ctx& c);\n")
         out.write("}\n")
-    with open(os.path.join(args.out_dir, "recomp_table.cpp"), "w") as out:
-        out.write('#include "recomp_decls.h"\n\nnamespace recomp\n{\n')
+    with KeepIfSame(os.path.join(args.out_dir, "recomp_table.cpp")) as out:
+        out.write('#include "recomp_decls.h"\n\n')
+        out.write(f'namespace {namespace}\n{{\n')
         tname = "kExtraFunction" if args.extra_table else "kFunction"
         out.write(f"extern const FunctionEntry {tname}Table[] = {{\n")
         for f in sorted(selected, key=lambda f: f["start"]):

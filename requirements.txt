@@ -1,0 +1,8 @@
+# Core ELF analysis and AArch64 translation
+capstone>=5,<6
+pyelftools>=0.31,<1
+
+# Standalone tools/asset_compat.py utility
+UnityPy>=1,<2
+Pillow
+texture2ddecoder

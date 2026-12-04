@@ -485,6 +485,19 @@ public final class AssetManagerNatives {
   //                                    jint screen_height_dp, jint screen_layout, jint ui_mode,
   //                                    jint color_mode, jint major_version) {
   public static void nativeSetConfiguration(
+      long ptr, int mcc, int mnc, String locale, int orientation, int touchscreen, int density,
+      int keyboard, int keyboardHidden, int navigation, int screenWidth, int screenHeight,
+      int smallestScreenWidthDp, int screenWidthDp, int screenHeightDp, int screenLayout,
+      int uiMode, int colorMode, int grammaticalGender, int majorVersion) {
+    if (grammaticalGender != 0) {
+      throw dur.android.Unimplemented.report("Android resource matching by grammatical gender");
+    }
+    nativeSetConfiguration(ptr, mcc, mnc, locale, orientation, touchscreen, density, keyboard,
+        keyboardHidden, navigation, screenWidth, screenHeight, smallestScreenWidthDp,
+        screenWidthDp, screenHeightDp, screenLayout, uiMode, colorMode, majorVersion);
+  }
+
+  public static void nativeSetConfiguration(
       long ptr,
       int mcc,
       int mnc,
@@ -1457,6 +1470,14 @@ public final class AssetManagerNatives {
   public static long nativeThemeCreate(long ptr) {
     CppAssetManager2 assetmanager = AssetManagerFromLong(ptr);
     return Registries.NATIVE_THEME9_REGISTRY.register(assetmanager.NewTheme());
+  }
+
+  private static final class ThemeAllocation {
+    private static final long CLEANUP = dur.android.natives.Addresses.javaFreeFunction(AssetManagerNatives::nativeThemeDestroy);
+  }
+
+  public static long nativeGetThemeFreeFunction() {
+    return ThemeAllocation.CLEANUP;
   }
 
   // static void NativeThemeDestroy(JNIEnv* /*env*/, jclass /*clazz*/, jlong theme_ptr) {

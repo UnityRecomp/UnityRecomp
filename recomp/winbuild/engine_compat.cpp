@@ -24,6 +24,7 @@
 #include <intrin.h>
 
 #include "recomp_log.h"
+#include "pc_input.h"
 
 // il2cpp-api.cpp is compiled with these renamed (build_gameassembly.py)
 extern "C" uint32_t dur_orig_il2cpp_method_get_param_count(const MethodInfo* method);
@@ -57,6 +58,7 @@ extern "C" __declspec(dllexport) Il2CppObject* il2cpp_runtime_invoke(const Metho
             *exc = nullptr;
         return nullptr;
     }
+    recomp::pc::OnUpdate(method, obj);
     return dur_orig_il2cpp_runtime_invoke(method, obj, params, exc);
 }
 

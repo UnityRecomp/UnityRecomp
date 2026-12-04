@@ -1,4 +1,4 @@
-"""Reads an IL2CPP global-metadata.dat (v24.x, Unity 2019.x) together with the
+"""Reads an IL2CPP global-metadata.dat together with the
 game's ARM64 libil2cpp.so and lists every managed method that has code:
 address, full name and the signature string IL2CPP uses for internal calls
 (the same format as libil2cpp.icalls), plus the icall trampolines.
@@ -59,6 +59,20 @@ class Metadata:
             raise SystemExit("bad metadata sanity")
         from il2cpp_versions import layout
         self.L = layout(self.version)
+        if self.L.get("unity") == "2018.4.12f1":
+            header_size = 8 + 8 * len(self.L["header"])
+            if len(self.d) < header_size or struct.unpack_from("<i", self.d, 8)[0] != header_size:
+                raise SystemExit("not a conventional Unity 2018.4.12f1 metadata header")
+            for i, name in enumerate(self.L["header"]):
+                off, size = struct.unpack_from("<ii", self.d, 8 + 8 * i)
+                if off < 0 or size < 0 or off + size > len(self.d) or (size and off < header_size):
+                    raise SystemExit("invalid metadata table: " + name)
+            rows = {"typeDefinitions": self.L["typedef"][0], "methods": self.L["method"][0],
+                    "parameters": "<iIi", "fields": "<iiI", "images": "<10i", "rgctxEntries": "<ii"}
+            for name, fmt in rows.items():
+                i = self.L["header"].index(name)
+                if struct.unpack_from("<i", self.d, 12 + 8 * i)[0] % struct.calcsize(fmt):
+                    raise SystemExit("invalid metadata row size: " + name)
         self.h = {}
         for i, n in enumerate(self.L["header"]):
             self.h[n] = struct.unpack_from("<ii", self.d, 8 + 8 * i)
@@ -226,37 +240,53 @@ def main():
         k = key_of(data, kind, byref)
         return k.rsplit("_T", 1)[0] if k and k.startswith("S") else k
 
-    # code registration: codeGenModules
-    n_modules = img.u32(code_reg + L["code"]["modules"][0])
-    modules_ptr = img.ptr(code_reg + L["code"]["modules"][1])
-    modules = {}
-    reverse_tokens = {}
-    for m in range(n_modules):
-        mp = img.ptr(modules_ptr + 8 * m)
-        name = img.cstr(img.ptr(mp))
-        count = img.u32(mp + 8)
-        ptrs = img.ptr(mp + 16)
-        modules[name] = (count, ptrs)
-        # reverse P/Invoke wrappers: (method token, index in CodeRegistration.reversePInvokeWrappers)
-        MODL = L["module"]
-        rn, rp = img.u32(mp + MODL["reverse_count"]), img.ptr(mp + MODL["reverse"])
-        for i in range(rn if rp else 0):
-            reverse_tokens[(name, img.u32(rp + 24 * i))] = struct.unpack("<i", img.read(rp + 24 * i + 4, 4))[0]
+    # Stock 2018 has one global method pointer table, not modules.
+    old_global = bool(L["code"].get("methods"))
+    if old_global:
+        co, po = L["code"]["methods"]
+        global_count, global_ptrs = img.u32(code_reg + co), img.ptr(code_reg + po)
+        if global_count > 10_000_000 or (global_count and not global_ptrs):
+            raise SystemExit("invalid global method table")
+    else:
+        # code registration: codeGenModules
+        n_modules = img.u32(code_reg + L["code"]["modules"][0])
+        modules_ptr = img.ptr(code_reg + L["code"]["modules"][1])
+        modules = {}
+        reverse_tokens = {}
+        for m in range(n_modules):
+            mp = img.ptr(modules_ptr + 8 * m)
+            name = img.cstr(img.ptr(mp))
+            count = img.u32(mp + 8)
+            ptrs = img.ptr(mp + 16)
+            modules[name] = (count, ptrs)
+            # reverse P/Invoke wrappers: (method token, index in CodeRegistration.reversePInvokeWrappers)
+            MODL = L["module"]
+            rn, rp = img.u32(mp + MODL["reverse_count"]), img.ptr(mp + MODL["reverse"])
+            for i in range(rn if rp else 0):
+                reverse_tokens[(name, img.u32(rp + 24 * i))] = struct.unpack("<i", img.read(rp + 24 * i + 4, 4))[0]
 
     out = []
     reverse = []
     for im in images:
         iname = md.string(im[0])
-        if iname not in modules:
-            continue
-        count, ptrs = modules[iname]
+        if old_global:
+            count, ptrs = global_count, global_ptrs
+        else:
+            if iname not in modules:
+                continue
+            count, ptrs = modules[iname]
         for ti in range(im[2], im[2] + im[3]):
             t = typedefs[ti]
             cls = typedef_name(ti)
             mstart, mcount = t[TD["methodStart"]], t[TD["method_count"]]
             for mi in range(mstart, mstart + mcount):
                 m = methods[mi]
-                rindex = reverse_tokens.get((iname, m[MD["token"]]))
+                if old_global:
+                    rindex = m[MD["reverseIndex"]]
+                    if rindex < 0:
+                        rindex = None
+                else:
+                    rindex = reverse_tokens.get((iname, m[MD["token"]]))
                 if rindex is not None:
                     try:
                         rkeys = [type_key(params[pi][2]) for pi in range(m[MD["paramStart"]], m[MD["paramStart"]] + m[MD["paramCount"]])]
@@ -265,10 +295,13 @@ def main():
                         rkeys, rret = None, None
                     reverse.append({"index": rindex, "name": cls + "::" + md.string(m[MD["name"]]),
                                     "ret": rret, "params": rkeys})
-                rid = m[MD["token"]] & 0xFFFFFF
-                if not 0 < rid <= count:
+                if old_global:
+                    index = m[MD["methodIndex"]]
+                else:
+                    index = (m[MD["token"]] & 0xFFFFFF) - 1
+                if not 0 <= index < count:
                     continue
-                addr = img.ptr(ptrs + 8 * (rid - 1))
+                addr = img.ptr(ptrs + 8 * index)
                 if not addr:
                     continue
                 pnames = []

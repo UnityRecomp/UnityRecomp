@@ -25,7 +25,14 @@ def main():
     so, table_path, iface_path, names_path, out_path = sys.argv[1:6]
     img = Image(so)
     md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
-    funcs = {f["addr"]: f for f in json.load(open(table_path))["functions"] if f["sec"] == ".text"}
+    all_funcs = json.load(open(table_path))["functions"]
+    funcs = {f["addr"]: f for f in all_funcs if f["sec"] == ".text"}
+    # the game's generated code in every section (gen.text: generated functions
+    # in .text; il2cpp: the il2cpp section): translated, so never part of the
+    # runtime frontier. Without this, generated callees of translated runtime
+    # helpers ended in the frontier as "no FDE" and their Unbound handler
+    # shadowed the translated function in CallImport.
+    generated = {f["addr"] for f in all_funcs if f["sec"] in ("gen.text", "il2cpp")}
     names = {int(k, 16): v["name"] for k, v in json.load(open(names_path)).items()}
     # names over the Android NDK's libc++ types (std::__ndk1::string...) can never
     # bind to the native Windows libil2cpp (other layout): treated as unnamed, so
@@ -138,6 +145,8 @@ def main():
     def pure(a, stack=()):
         if a in plt_names:
             return plt_names[a] in PURE_LIBC
+        if a in generated:
+            return True  # translated game code: its own effects are translated with it
         if a in memo:
             return memo[a]
         if a in stack:
@@ -157,7 +166,7 @@ def main():
         if a in seen:
             continue
         seen.add(a)
-        if a in plt_names:
+        if a in plt_names or a in generated:
             continue
         if a in names and not names[a].startswith("_Z") or a in names and "il2cpp" in names[a]:
             frontier.add(a)  # named: bind natively, never look inside

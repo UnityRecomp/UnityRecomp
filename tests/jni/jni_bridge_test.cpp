@@ -351,6 +351,44 @@ int main(int argc, char** argv)
     CHECK(I<P (*)(P)>("GetDirectBufferAddress(System.IntPtr)")(bb) == reinterpret_cast<P>(buffer) &&
           I<int64_t (*)(P)>("GetDirectBufferCapacity(System.IntPtr)")(bb) == 16, "direct byte buffer");
 
+    // 15. Unity 2019 / 2021 forms: arguments as a managed jvalue[], To*Array(T[])
+    {
+        auto args = [](std::initializer_list<jvalue> v) {
+            void* m = managed::NewArray(managed::Elem::Long, int32_t(v.size()));
+            memcpy(managed::ArrayData(m), v.begin(), v.size() * sizeof(jvalue));
+            return m;
+        };
+        jvalue x{}, y{};
+        x.i = 2; y.i = 3;
+        static std::string key;
+        auto N = [](const char* name) { key = std::string(name) + "(System.IntPtr,System.IntPtr,UnityEngine.jvalue[])"; return key.c_str(); };
+        CHECK(I<int32_t (*)(P, P, void*)>(N("CallStaticIntMethod"))(cls, SM(cls, u"add", u"(II)I"), args({ x, y })) == 5, "2021 static int call (jvalue[])");
+        x.f = 5.0f;
+        CHECK(I<float (*)(P, P, void*)>(N("CallStaticFloatMethod"))(cls, SM(cls, u"halfFloat", u"(F)F"), args({ x })) == 2.5f, "2021 static float call (jvalue[])");
+        x.l = reinterpret_cast<jobject>(s1); y.l = reinterpret_cast<jobject>(s2);
+        CHECK(Eq(I<void* (*)(P, P, void*)>(N("CallStaticStringMethod"))(cls, SM(cls, u"concat", u"(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"), args({ x, y })), u"ação ✓"), "2021 static string call (jvalue[])");
+        P same2 = I<P (*)(P, P, void*)>(N("CallStaticObjectMethod"))(cls, SM(cls, u"identity", u"(Ljava/lang/Object;)Ljava/lang/Object;"), args({ x }));
+        CHECK(I<bool (*)(P, P)>("IsSameObject(System.IntPtr,System.IntPtr)")(same2, s1), "2021 static object call (jvalue[])");
+        I<void (*)(P, P, void*)>(N("CallStaticVoidMethod"))(cls, SM(cls, u"touch", u"()V"), nullptr);
+        CHECK(I<int32_t (*)(P, P)>("GetStaticIntField(System.IntPtr,System.IntPtr)")(cls, fid(u"sInt", u"I")) == 43, "2021 static void call, null args");
+        x.i = 40; y.l = reinterpret_cast<jobject>(NewStringFromStr(S(u"old")));
+        P o2 = I<P (*)(P, P, void*)>(N("NewObject"))(cls, IM(cls, u"<init>", u"(ILjava/lang/String;)V"), args({ x, y }));
+        CHECK(o2 != 0, "2021 NewObject (jvalue[])");
+        x.i = 2;
+        CHECK(I<int32_t (*)(P, P, void*)>(N("CallIntMethod"))(o2, IM(cls, u"addInstance", u"(I)I"), args({ x })) == 42, "2021 instance int call (jvalue[])");
+        CHECK(Eq(I<void* (*)(P, P, void*)>(N("CallStringMethod"))(o2, IM(cls, u"describe", u"()Ljava/lang/String;"), nullptr), u"old:42"), "2021 instance string call (jvalue[])");
+        void* mi = managed::NewArray(managed::Elem::Int, 5);
+        for (int i = 0; i < 5; i++)
+            static_cast<int32_t*>(managed::ArrayData(mi))[i] = i + 1;
+        x.l = reinterpret_cast<jobject>(I<P (*)(void*)>("ToIntArray(System.Int32[])")(mi));
+        CHECK(I<int32_t (*)(P, P, void*)>(N("CallStaticIntMethod"))(cls, SM(cls, u"sum", u"([I)I"), args({ x })) == 15, "2021 ToIntArray(int[]) passed to Java");
+        void* mo = managed::NewArray(managed::Elem::IntPtr, 2);
+        static_cast<P*>(managed::ArrayData(mo))[0] = s1;
+        static_cast<P*>(managed::ArrayData(mo))[1] = s2;
+        P oa2 = I<P (*)(void*, P)>("ToObjectArray(System.IntPtr[],System.IntPtr)")(mo, 0);
+        CHECK(I<bool (*)(P, P)>("IsSameObject(System.IntPtr,System.IntPtr)")(I<P (*)(P, int32_t)>("GetObjectArrayElement(System.IntPtr,System.Int32)")(oa2, 1), s2), "2019 ToObjectArray(IntPtr[])");
+    }
+
     DeleteGlobalRef(cls);
     printf("%d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;

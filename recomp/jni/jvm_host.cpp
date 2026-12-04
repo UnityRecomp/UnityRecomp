@@ -61,6 +61,29 @@ namespace dur::jni
                 Log("JVM: JNI_CreateJavaVM not exported by %s", Narrow(g_config.jvmDll).c_str());
                 return false;
             }
+            // android.os.Environment reads its roots from the process environment once
+            // (getDirectory: System.getenv, else "/data"...). Point the data partition and
+            // the legacy shared storage at the app's real folders, so getDataDirectory()
+            // and getLegacyExternalStorageDirectory() are directories of this machine
+            // (java.io.File space queries and StatFs work on them). A value already set
+            // in the environment is kept.
+            if (!g_config.androidData.empty())
+            {
+                std::wstring data = Wide(g_config.androidData), ext = data + L"\\external";
+                for (size_t i = 3; i <= ext.size(); i++)  // every level, as mkdirs
+                    if (i == ext.size() || ext[i] == L'\\' || ext[i] == L'/')
+                        CreateDirectoryW(ext.substr(0, i).c_str(), nullptr);
+                const std::pair<const wchar_t*, std::wstring> env[] = { { L"ANDROID_DATA", data }, { L"EXTERNAL_STORAGE", ext } };
+                for (const auto& kv : env)
+                {
+                    wchar_t cur[2];
+                    if (GetEnvironmentVariableW(kv.first, cur, 2) == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND)
+                    {
+                        _wputenv_s(kv.first, kv.second.c_str());  // CRT and Win32 environment (JDK reads the latter)
+                        Log("JVM: %s=%s for android.os.Environment", Narrow(kv.first).c_str(), Narrow(kv.second).c_str());
+                    }
+                }
+            }
             std::vector<JavaVMOption> opts;
             for (const std::string& o : g_config.options)
                 opts.push_back({ const_cast<char*>(o.c_str()), nullptr });
@@ -132,8 +155,8 @@ namespace dur::jni
             if (eq == std::string::npos)
                 continue;
             std::string k = line.substr(0, eq), v = line.substr(eq + 1);
-            if (k == "jvm")
-                c.jvmDll = Wide(v);
+            if (k == "jvm")  // absolute, or relative to the game folder (its own runtime, tools/jdk.py)
+                c.jvmDll = (v.size() > 1 && v[1] == ':') ? Wide(v) : dir + L"\\" + Wide(v);
             else if (k == "option")
                 c.options.push_back(v);
             else if (k == "home")
@@ -168,6 +191,8 @@ namespace dur::jni
             return false;
         if (!classpath.empty())
             c.options.push_back("-Djava.class.path=" + classpath);
+        // the game folder, where the host's Java side finds java/app.json
+        c.options.push_back("-Ddur.game.dir=" + Narrow(dir));
         if (!home.empty())
         {
             std::string h = (home.size() > 1 && home[1] == ':') ? home : Narrow(dir) + "\\" + home;

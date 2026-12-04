@@ -1,5 +1,6 @@
 #include "recomp_ctx.h"
 #include "recomp_bridge.h"
+#include "elf_planned_link.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -53,6 +54,16 @@ namespace recomp
 
     void CallImport(Ctx& c, uint64_t guestAddress)
     {
+        if (ElfExecution::TryImport(c, guestAddress))
+            return;
+        // A supplemental translation can provide the body of a function an
+        // earlier batch still calls through its import slot.
+        if (Function f = Lookup(kExtraFunctionTable, kExtraFunctionCount, guestAddress))
+        {
+            f(c);
+            return;
+        }
+
         auto it = ImportHandlers().find(guestAddress);
         if (it != ImportHandlers().end())
         {
@@ -122,6 +133,10 @@ namespace recomp
 
     void CallIndirect(Ctx& c, uint64_t hostAddress)
     {
+        if (ElfTlsThread::TryResolve(c, hostAddress))
+            return;
+        if (ElfExecution::TryIndirect(c, hostAddress))
+            return;
         // Pointers read from patched tables are entry thunks: call the
         // recompiled function directly instead of bouncing through native code.
         if (Function f = FunctionForThunk(hostAddress))

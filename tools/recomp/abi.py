@@ -1,6 +1,10 @@
 # Shared ABI description for the bridge generators: parses Il2CppDumper method
 # signatures and emits C++ that moves arguments between the arm64 Ctx
-# (AAPCS64, Apple variant) and native Windows x64 calls.
+# (AAPCS64 as Android/Linux use it: every stacked argument takes at least an
+# 8-byte slot, and the bits of a register above an argument's own size are
+# unspecified; the Apple variant packs stacked arguments by natural size and
+# extends small integers, which Android code does not do) and native Windows
+# x64 calls.
 import re
 
 INTS = {"int32_t": ("int32_t", True, 4), "uint32_t": ("uint32_t", False, 4), "int64_t": ("int64_t", True, 8),
@@ -60,9 +64,12 @@ class Unpacker:
         self.lines = []
 
     def stack_slot(self, size, align):
+        # AAPCS64 B.4/C.16: the size of a stacked argument is rounded up to a
+        # multiple of 8 and the NSAA to at least 8-byte alignment
+        align = max(align, 8)
         self.stack = (self.stack + align - 1) // align * align
         off = self.stack
-        self.stack += size
+        self.stack += (size + 7) // 8 * 8
         return off
 
     def take(self, key, name):
@@ -70,7 +77,10 @@ class Unpacker:
         L = self.lines
         if key == "P" or key in INTS:
             if self.ngrn < 8:
-                L.append(f"{t} {name} = ({t})(c.x[{self.ngrn}]);")
+                # only the argument's own low bits are defined (no Apple-style extension)
+                width = 8 if key == "P" else INTS[key][2]
+                raw = f"c.x[{self.ngrn}]" if width == 8 else f"uint{width * 8}_t(c.x[{self.ngrn}])"
+                L.append(f"{t} {name} = ({t})({raw});")
                 self.ngrn += 1
             else:
                 size = 8 if key == "P" else INTS[key][2]

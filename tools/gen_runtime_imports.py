@@ -16,7 +16,7 @@ import glob, json, os, re, subprocess, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from elf_functions import Image
 
-CXXFILT = r"C:\msys64\ucrt64\bin\c++filt.exe"
+CXXFILT = os.environ.get("UNITYRECOMP_CXXFILT", "c++filt.exe")
 
 # Runtime functions whose arguments differ between the Android build and the
 # native Windows libil2cpp (or that are private there): hand-written adapters
@@ -30,6 +30,9 @@ CUSTOM = [("_Z28il2cpp_codegen_resolve_icallPKc", "ResolveIcall"),
 CUSTOM += [("il2cpp::icalls::mscorlib::System::CurrentSystemTimeZone::GetTimeZoneData40", "GetTimeZoneData")]
 CUSTOM += [("il2cpp::vm::ScopedThreadAttacher::ScopedThreadAttacher()", "ScopedThreadAttacherCtor"),
            ("il2cpp::vm::ScopedThreadAttacher::~ScopedThreadAttacher()", "ScopedThreadAttacherDtor")]
+# file-static in vm/ClassInlines.cpp (no address in the native build): the
+# adapter does what its source does, with the public API
+CUSTOM += [("il2cpp::vm::RaiseExceptionForNotFoundInterface(", "RaiseExceptionForNotFoundInterface")]
 # MonoIO icalls taking paths: host_path.h (Unix path rules of the Android BCL)
 CUSTOM += [("il2cpp::icalls::mscorlib::System::IO::MonoIO::" + f, "MonoIO_" + f)
            for f in ("Open", "GetFileAttributes", "SetFileAttributes", "GetFileStat", "CreateDirectory",

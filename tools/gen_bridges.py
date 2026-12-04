@@ -88,7 +88,7 @@ def main():
                 rev_skipped.append(r["name"])
                 continue
             add("Reverse:" + ", ".join([ret] + types), rev_p + 8 * i)
-    if MOD.get("initializer"):
+    if C.get("modules") and MOD.get("initializer"):
         nmod, mods = img.u32(code_reg + C["modules"][0]), img.ptr(code_reg + C["modules"][1])
         for m in range(nmod):
             add("Void0", img.ptr(mods + 8 * m) + MOD["initializer"])

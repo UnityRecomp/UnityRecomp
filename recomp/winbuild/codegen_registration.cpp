@@ -136,6 +136,9 @@ namespace
             }
     }
 
+    template<class T> auto UnresolvedCallCount(const T* c, int) -> decltype(c->unresolvedIndirectCallCount) { return c->unresolvedIndirectCallCount; }
+    template<class T> auto UnresolvedCallCount(const T* c, long) -> decltype(c->unresolvedVirtualCallCount) { return c->unresolvedVirtualCallCount; }
+
     void InstallStubs(Il2CppCodeRegistration* code)
     {
         size_t patched = 0;
@@ -146,7 +149,7 @@ namespace
 #if DUR_METADATA_VERSION >= 27
         Patch(&code->invokerPointers, code->invokerPointersCount,
               reinterpret_cast<InvokerMethod>(&StubInvoker5), patched);
-        Patch(&code->unresolvedVirtualCallPointers, code->unresolvedIndirectCallCount,
+        Patch(&code->unresolvedVirtualCallPointers, UnresolvedCallCount(code, 0),
               reinterpret_cast<Il2CppMethodPointer>(&StubMethod), patched);
 #else
         Patch(&code->invokerPointers, code->invokerPointersCount,
@@ -188,9 +191,16 @@ namespace
         g_imageBase = g_gameImage->Base();
         g_imageSize = g_gameImage->Size();
         auto unresolved = g_gameImage->ApplyRelocations(nullptr);
-        Log("%s: game image at %p (%.1f MB), %zu relative relocations, %zu imports bound to their PLT entries",
+        Log("%s: game image at %p (%.1f MB), %zu relative relocations, %zu external imports without a direct binding",
             g_game.name, reinterpret_cast<void*>(g_gameImage->Base()), g_gameImage->Size() / 1e6,
             g_gameImage->RelativeCount(), unresolved.size());
+        for (const auto& dependency : g_gameImage->Dependencies())
+            Log("ELF DT_NEEDED: %s", dependency.c_str());
+        for (const auto& import : unresolved)
+            if (!import.function || !g_gameImage->PltEntry(import.symbol))
+                Log("unresolved ELF %s %s '%s' at 0x%llx",
+                    import.weak ? "weak" : "strong", import.function ? "function" : "data",
+                    import.symbol.c_str(), static_cast<unsigned long long>(import.slot));
 
         uint64_t base = g_gameImage->Base();
         auto* code = reinterpret_cast<Il2CppCodeRegistration*>(base + g_game.codeRegistration);

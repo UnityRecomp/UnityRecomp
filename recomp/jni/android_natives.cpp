@@ -14,6 +14,8 @@
 //   Log              the recompiler's log
 //   Binder / Trace   no IPC and no tracing on the host: own process identity,
 //                    tracing disabled
+//   Linux statvfs    StatFs / Os.statvfs: the real volume (GetDiskFreeSpaceExW,
+//                    64-bit) of the host folder an Android path maps to
 // Methods are registered one by one, so a framework version lacking one of
 // them only loses that method.
 #include "jvm_host.h"
@@ -28,6 +30,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <io.h>
 #include <tlhelp32.h>
 
 namespace dur::jni::android
@@ -250,10 +253,13 @@ namespace dur::jni::android
         void FreeHolder(void* p) { free(p); }
         jlong JNICALL BinderNewHolder(JNIEnv*, jclass) { return reinterpret_cast<jlong>(calloc(1, 16)); }
         jlong JNICALL BinderFinalizer(JNIEnv*, jclass) { return reinterpret_cast<jlong>(&FreeHolder); }
-        void JNICALL ApplyFreeFunction(JNIEnv*, jclass, jlong fn, jlong ptr)
+        void JNICALL ApplyFreeFunction(JNIEnv* env, jclass, jlong fn, jlong ptr)
         {
-            if (fn && ptr)
-                reinterpret_cast<void (*)(void*)>(fn)(reinterpret_cast<void*>(ptr));
+            if (fn == reinterpret_cast<jlong>(&FreeHolder))
+                FreeHolder(reinterpret_cast<void*>(ptr));
+            else
+                env->ThrowNew(env->FindClass("java/lang/UnsupportedOperationException"),
+                              "NativeAllocationRegistry has no host cleanup for this allocation");
         }
         void JNICALL BinderSetPolicy(JNIEnv*, jclass, jint) {}
         jint JNICALL BinderGetPolicy(JNIEnv*, jclass) { return 0; }
@@ -364,6 +370,219 @@ namespace dur::jni::android
         }
         jboolean JNICALL OsIsatty(JNIEnv*, jobject, jobject) { return JNI_FALSE; }
 
+        // ---- libcore.io.Linux.statvfs / fstatvfs: the real volume of this machine -------
+        // android.os.StatFs, Os.statvfs and everything built on them (free space checks
+        // before downloads and extractions) ask the filesystem that holds a path. Paths
+        // the app gets from the host's Context are real Windows folders; paths written
+        // the Android way (/data, /data/data/PKG, /sdcard, /storage/emulated/0, /system)
+        // are resolved to the host folders that play those roles: the isolated data
+        // folder (unityrecomp_java.cfg android_data), its external/ storage, and the game
+        // folder for the read-only system partitions. The numbers are the volume's own,
+        // 64-bit, from GetDiskFreeSpaceExW (free space honours the user's disk quota).
+        std::wstring WideOf(const std::string& s)
+        {
+            int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+            std::wstring w(n > 0 ? n - 1 : 0, L'\0');
+            if (n > 1)
+                MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, &w[0], n);
+            return w;
+        }
+        std::string NarrowOf(const std::wstring& w)
+        {
+            int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
+            std::string s(n > 0 ? n - 1 : 0, '\0');
+            if (n > 1)
+                WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, &s[0], n, nullptr, nullptr);
+            return s;
+        }
+        std::wstring GameDirectory()
+        {
+            wchar_t buf[MAX_PATH * 4];
+            DWORD n = GetModuleFileNameW(nullptr, buf, DWORD(sizeof buf / sizeof buf[0]));
+            std::wstring p(buf, n);
+            size_t s = p.find_last_of(L"\\/");
+            return s == std::wstring::npos ? p : p.substr(0, s);
+        }
+        // "/a/b" starts with root "/a" as a whole component; rest receives "/b" (or "")
+        bool UnderRoot(const std::string& p, const std::string& root, std::string& rest)
+        {
+            if (p.compare(0, root.size(), root) != 0 || (p.size() > root.size() && p[root.size()] != '/'))
+                return false;
+            rest = p.substr(root.size());
+            return true;
+        }
+        // /data/user/N/PKG, /data/user_de/N/PKG, /storage/emulated/N, /mnt/user/N/...: N digits
+        bool UnderUserRoot(const std::string& p, const std::string& head, const std::string& tail, std::string& rest)
+        {
+            if (p.compare(0, head.size(), head) != 0)
+                return false;
+            size_t i = head.size(), j = i;
+            while (j < p.size() && p[j] >= '0' && p[j] <= '9')
+                j++;
+            if (j == i)
+                return false;
+            return UnderRoot(p.substr(j), tail, rest);
+        }
+        std::wstring HostPathOf(const std::string& path)
+        {
+            bool windows = (path.size() > 1 && path[1] == ':') || path.rfind("\\\\", 0) == 0 || path.empty() || path[0] != '/';
+            if (windows)
+                return WideOf(path);
+            const Config& c = CurrentConfig();
+            std::string data = c.androidData, pkg = "/" + c.packageName, rest;
+            if (!data.empty())
+            {
+                if (UnderRoot(path, "/data/data" + pkg, rest) || UnderUserRoot(path, "/data/user/", pkg, rest) ||
+                    UnderUserRoot(path, "/data/user_de/", pkg, rest))
+                    return WideOf(data + "\\data" + rest);
+                if (UnderUserRoot(path, "/storage/emulated/", "", rest) || UnderRoot(path, "/storage/self/primary", rest) ||
+                    UnderRoot(path, "/sdcard", rest) || UnderRoot(path, "/mnt/sdcard", rest))
+                    return WideOf(data + "\\external" + rest);
+                if (UnderRoot(path, "/data", rest))  // the data partition: the isolated data folder
+                    return WideOf(data + rest);
+            }
+            // "/", /system, /vendor, /product, /apex...: read-only partitions, the game folder
+            return GameDirectory();
+        }
+        jint ErrnoOf(DWORD e)
+        {
+            switch (e)
+            {
+            case ERROR_FILE_NOT_FOUND: case ERROR_PATH_NOT_FOUND: case ERROR_INVALID_NAME: case ERROR_BAD_PATHNAME:
+            case ERROR_INVALID_DRIVE: case ERROR_NOT_READY: return 2;  // ENOENT
+            case ERROR_ACCESS_DENIED: case ERROR_SHARING_VIOLATION: return 13;  // EACCES
+            case ERROR_FILENAME_EXCED_RANGE: return 36;  // ENAMETOOLONG
+            case ERROR_INVALID_HANDLE: return 9;  // EBADF
+            default: return 5;  // EIO
+            }
+        }
+        void ThrowErrno(JNIEnv* e, const char* fn, jint err)
+        {
+            jclass c = e->FindClass("android/system/ErrnoException");
+            if (!c)
+                return;  // NoClassDefFoundError pending
+            jmethodID ctor = e->GetMethodID(c, "<init>", "(Ljava/lang/String;I)V");
+            jstring f = e->NewStringUTF(fn);
+            if (ctor)
+                e->Throw(static_cast<jthrowable>(e->NewObject(c, ctor, f, err)));
+            e->DeleteLocalRef(f);
+            e->DeleteLocalRef(c);
+        }
+        std::mutex g_statLock;
+        std::vector<std::wstring> g_statLogged;
+        // statvfs of a host path; nullptr (ErrnoException pending) when the path does not exist
+        jobject StatVfs(JNIEnv* e, const char* fn, const std::string& asked, std::wstring path)
+        {
+            DWORD attr = GetFileAttributesW(path.c_str());
+            if (attr == INVALID_FILE_ATTRIBUTES)
+            {
+                ThrowErrno(e, fn, ErrnoOf(GetLastError()));
+                return nullptr;
+            }
+            // GetDiskFreeSpaceExW takes a directory: a file's own folder
+            std::wstring dir = path;
+            if (!(attr & FILE_ATTRIBUTE_DIRECTORY))
+            {
+                size_t s = dir.find_last_of(L"\\/");
+                dir = s == std::wstring::npos ? L"." : dir.substr(0, s + 1);
+            }
+            if (dir.empty() || (dir.back() != L'\\' && dir.back() != L'/'))
+                dir += L'\\';
+            ULARGE_INTEGER avail{}, total{}, freeAll{};
+            if (!GetDiskFreeSpaceExW(dir.c_str(), &avail, &total, &freeAll))
+            {
+                ThrowErrno(e, fn, ErrnoOf(GetLastError()));
+                return nullptr;
+            }
+            wchar_t vol[MAX_PATH + 1] = L"";
+            DWORD spc = 0, bps = 0, nfree = 0, nclusters = 0, serial = 0, maxComp = 255, fsFlags = 0;
+            uint64_t unit = 0;
+            if (GetVolumePathNameW(dir.c_str(), vol, MAX_PATH))
+            {
+                if (GetDiskFreeSpaceW(vol, &spc, &bps, &nfree, &nclusters))
+                    unit = uint64_t(spc) * bps;  // the allocation unit (cluster)
+                if (!GetVolumeInformationW(vol, nullptr, 0, &serial, &maxComp, &fsFlags, nullptr, 0))
+                    serial = 0, maxComp = 255, fsFlags = 0;
+            }
+            if (!unit)
+                unit = 4096;  // volume without cluster geometry (network share): ext4's block size
+            // StatFs.getBlockSize()/getAvailableBlocks() are int (f_frsize, f_bavail cast to int):
+            // a large volume is described in a larger unit so the block counts stay positive ints,
+            // as the bytes they multiply back to are the same.
+            while (total.QuadPart / unit > 0x7fffffffULL)
+                unit *= 2;
+            const jlong ST_RDONLY = 1, ST_NOSUID = 2, ST_NODEV = 4;
+            jlong flags = ST_NOSUID | ST_NODEV | ((fsFlags & FILE_READ_ONLY_VOLUME) ? ST_RDONLY : 0);
+            jclass c = e->FindClass("android/system/StructStatVfs");
+            if (!c)
+                return nullptr;
+            jmethodID ctor = e->GetMethodID(c, "<init>", "(JJJJJJJJJJJ)V");
+            // NTFS has no fixed inode table: f_files/f_ffree/f_favail 0, as Linux reports for such filesystems
+            jobject r = ctor ? e->NewObject(c, ctor, jlong(unit), jlong(unit), jlong(total.QuadPart / unit),
+                                            jlong(freeAll.QuadPart / unit), jlong(avail.QuadPart / unit), jlong(0), jlong(0),
+                                            jlong(0), jlong(serial), flags, jlong(maxComp))
+                             : nullptr;
+            e->DeleteLocalRef(c);
+            {
+                std::lock_guard<std::mutex> g(g_statLock);
+                bool seen = false;
+                for (const std::wstring& s : g_statLogged)
+                    seen |= s == dir;
+                if (!seen)
+                {
+                    g_statLogged.push_back(dir);
+                    Log("Android host: %s(%s) -> %s: %.2f GiB free of %.2f GiB (%.2f GiB for the app), block %llu",
+                        fn, asked.c_str(), NarrowOf(dir).c_str(), freeAll.QuadPart / 1073741824.0,
+                        total.QuadPart / 1073741824.0, avail.QuadPart / 1073741824.0, (unsigned long long)unit);
+                }
+            }
+            return r;
+        }
+        jobject JNICALL OsStatvfs(JNIEnv* e, jobject, jstring path)
+        {
+            if (!path)
+            {
+                e->ThrowNew(e->FindClass("java/lang/NullPointerException"), "path == null");
+                return nullptr;
+            }
+            std::string p = Str(e, path);
+            return StatVfs(e, "statvfs", p, HostPathOf(p));
+        }
+        // fstatvfs: the file a java.io.FileDescriptor refers to (HotSpot on Windows keeps its HANDLE)
+        jobject JNICALL OsFstatvfs(JNIEnv* e, jobject, jobject fd)
+        {
+            HANDLE h = INVALID_HANDLE_VALUE;
+            if (fd)
+            {
+                jclass c = e->GetObjectClass(fd);
+                jfieldID hf = e->GetFieldID(c, "handle", "J");
+                if (hf)
+                    h = reinterpret_cast<HANDLE>(e->GetLongField(fd, hf));
+                else
+                    e->ExceptionClear();
+                if (h == INVALID_HANDLE_VALUE)
+                {
+                    jfieldID ff = e->GetFieldID(c, "fd", "I");
+                    if (!ff)
+                        e->ExceptionClear();
+                    else if (int n = e->GetIntField(fd, ff); n >= 0)
+                        h = reinterpret_cast<HANDLE>(_get_osfhandle(n));
+                }
+                e->DeleteLocalRef(c);
+            }
+            wchar_t buf[MAX_PATH * 4];
+            DWORD n = h == INVALID_HANDLE_VALUE ? 0 : GetFinalPathNameByHandleW(h, buf, DWORD(sizeof buf / sizeof buf[0]), FILE_NAME_NORMALIZED);
+            if (!n || n >= sizeof buf / sizeof buf[0])
+            {
+                ThrowErrno(e, "fstatvfs", 9);  // EBADF
+                return nullptr;
+            }
+            std::wstring p(buf, n);
+            if (p.rfind(L"\\\\?\\", 0) == 0 && p.size() > 5 && p[5] == L':')
+                p = p.substr(4);
+            return StatVfs(e, "fstatvfs", NarrowOf(p), p);
+        }
+
         jfloat JNICALL VmHeapUtil(JNIEnv*, jobject) { return 0.75f; }
         jlong JNICALL VmFinalizerTimeout(JNIEnv*, jobject) { return 10000; }
         jint JNICALL VmSdk(JNIEnv*, jclass, jint def)
@@ -383,6 +602,20 @@ namespace dur::jni::android
         void JNICALL VmRegisterAppInfo(JNIEnv*, jclass, jstring, jstring, jstring, jobjectArray, jint) {}
         jboolean JNICALL VmFalseStaticS(JNIEnv*, jclass, jstring) { return JNI_FALSE; }
         jboolean JNICALL VmTrueStaticS(JNIEnv*, jclass, jstring) { return JNI_TRUE; }
+
+        // com.android.internal.os.BinderInternal.getContextObject(): the process's
+        // handle to servicemanager. On the host it is dur.android.HostServiceManager,
+        // a local Binder that hands out the services the host implements.
+        jobject JNICALL BinderContextObject(JNIEnv* e, jclass)
+        {
+            jclass sm = e->FindClass("dur/android/HostServiceManager");
+            if (!sm)
+                return nullptr;  // NoClassDefFoundError pending: reported to the caller
+            jmethodID get = e->GetStaticMethodID(sm, "contextObject", "()Landroid/os/IBinder;");
+            jobject r = get ? e->CallStaticObjectMethod(sm, get) : nullptr;
+            e->DeleteLocalRef(sm);
+            return r;
+        }
 
         struct Native
         {
@@ -480,7 +713,8 @@ namespace dur::jni::android
             N("flushPendingCommands", "()V", Nop),
             N("getNativeBBinderHolder", "()J", BinderNewHolder), N("getNativeFinalizer", "()J", BinderFinalizer),
         };
-        static const Native nar[] = { N("applyFreeFunction", "(JJ)V", ApplyFreeFunction) };
+        static const Native nar[] = { N("applyNativeFreeFunction", "(JJ)V", ApplyFreeFunction),
+                                      N("applyFreeFunction", "(JJ)V", ApplyFreeFunction) }; // older host jar
         static const Native trace[] = {
             N("nativeGetEnabledTags", "()J", TraceTags), N("nativeSetAppTracingAllowed", "(Z)V", TraceSetBool),
             N("nativeSetTracingEnabled", "(Z)V", TraceSetBool), N("nativeTraceBegin", "(JLjava/lang/String;)V", TraceBegin),
@@ -523,12 +757,16 @@ namespace dur::jni::android
             N("getpid", "()I", OsPid), N("getppid", "()I", OsPpid), N("gettid", "()I", OsTid),
             N("getenv", "(Ljava/lang/String;)Ljava/lang/String;", OsGetenv), N("strerror", "(I)Ljava/lang/String;", OsStrerror),
             N("sysconf", "(I)J", OsSysconf), N("isatty", "(Ljava/io/FileDescriptor;)Z", OsIsatty),
+            N("statvfs", "(Ljava/lang/String;)Landroid/system/StructStatVfs;", OsStatvfs),
+            N("fstatvfs", "(Ljava/io/FileDescriptor;)Landroid/system/StructStatVfs;", OsFstatvfs),
         };
 #define REG(cls, arr) Register(e, cls, arr, int(sizeof(arr) / sizeof(arr[0])))
         int n = REG("android/os/SystemProperties", props) + REG("android/util/Log", log) + REG("android/os/SystemClock", clock) +
                 REG("android/os/MessageQueue", mq) + REG("android/os/Process", proc) + REG("android/os/Binder", binder) +
                 REG("android/os/Trace", trace) + REG("dalvik/system/VMRuntime", vm) + REG("libcore/io/Linux", linux) +
                 REG("libcore/util/NativeAllocationRegistry", nar);
+        static const Native binderInternal[] = { N("getContextObject", "()Landroid/os/IBinder;", BinderContextObject) };
+        n += REG("com/android/internal/os/BinderInternal", binderInternal);
         return n;
     }
 
@@ -541,6 +779,10 @@ namespace dur::jni::android
             e->ExceptionClear();
             return "dur.android.HostRuntime not on the class path (dur.bat jvm GAME)";
         }
+        if (jmethodID display = e->GetStaticMethodID(rt, "setDisplayConfiguration", "(III)V"))
+            e->CallStaticVoidMethod(rt, display, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), GetDpiForSystem());
+        else
+            e->ExceptionClear(); // older host jar
         jmethodID start = e->GetStaticMethodID(rt, "start", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
         jstring a = e->NewStringUTF(dataDir.c_str()), b = e->NewStringUTF(packageName.c_str());
         auto r = static_cast<jstring>(e->CallStaticObjectMethod(rt, start, a, b));

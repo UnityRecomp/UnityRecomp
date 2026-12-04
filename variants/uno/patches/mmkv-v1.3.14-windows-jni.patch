@@ -1,0 +1,552 @@
+diff --git a/Android/MMKV/mmkv/src/main/cpp/native-bridge.cpp b/Android/MMKV/mmkv/src/main/cpp/native-bridge.cpp
+index 2a828c2..05ad659 100644
+--- a/Android/MMKV/mmkv/src/main/cpp/native-bridge.cpp
++++ b/Android/MMKV/mmkv/src/main/cpp/native-bridge.cpp
+@@ -20,7 +20,7 @@
+ 
+ #include "MMKVPredef.h"
+ 
+-#ifdef MMKV_ANDROID
++#ifdef MMKV_WIN32
+ 
+ #    include "MMBuffer.h"
+ #    include "MMKV.h"
+@@ -29,7 +29,8 @@
+ #    include <cstdint>
+ #    include <jni.h>
+ #    include <string>
+-#    include <android/api-level.h>
++#    include <cstdarg>
++#    include <cstdio>
+ 
+ using namespace std;
+ using namespace mmkv;
+@@ -56,7 +57,7 @@ namespace mmkv {
+ #define InternalLogInfo(format, ...) \
+     internalLogWithLevel(MMKV_NAMESPACE_PREFIX::MMKVLogInfo, __MMKV_FILE_NAME__, __func__, __LINE__, format, ##__VA_ARGS__)
+ 
+-extern "C" JNIEXPORT JNICALL jint JNI_OnLoad(JavaVM *vm, void *reserved) {
++extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
+     g_currentJVM = vm;
+     JNIEnv *env;
+     if (vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) != JNI_OK) {
+@@ -109,14 +110,6 @@ extern "C" JNIEXPORT JNICALL jint JNI_OnLoad(JavaVM *vm, void *reserved) {
+         InternalLogError("fail to get method id for onContentChangedByOuterProcess()");
+     }
+ 
+-    // Note: If you use NDK r23 or older, you can get API level by accessing android.os.Build.VERSION.SDK_INT
+-    g_android_api = android_get_device_api_level();
+-#ifdef MMKV_STL_SHARED
+-    InternalLogInfo("current API level = %d, libc++_shared=%d", g_android_api, MMKV_STL_SHARED);
+-#else
+-    InternalLogInfo("current API level = %d, libc++_shared=?", g_android_api);
+-#endif
+-
+     return JNI_VERSION_1_6;
+ }
+ 
+@@ -127,30 +120,34 @@ namespace mmkv {
+ 
+ static string jstring2string(JNIEnv *env, jstring str);
+ 
+-MMKV_JNI void jniInitialize(JNIEnv *env, jobject obj, jstring rootDir, jstring cacheDir, jint logLevel) {
+-    if (!rootDir) {
+-        return;
++static MMKVPath_t jstring2path(JNIEnv *env, jstring str) {
++    if (!str) {
++        return {};
++    }
++    const auto length = env->GetStringLength(str);
++    MMKVPath_t result(length, L'\0');
++    if (length != 0) {
++        env->GetStringRegion(str, 0, length, reinterpret_cast<jchar *>(result.data()));
+     }
+-    const char *kstr = env->GetStringUTFChars(rootDir, nullptr);
+-    if (kstr) {
+-        MMKV::initializeMMKV(kstr, (MMKVLogLevel) logLevel);
+-        env->ReleaseStringUTFChars(rootDir, kstr);
++    return result;
++}
+ 
+-        g_android_tmpDir = jstring2string(env, cacheDir);
++static MMKVMode windowsMode(jint mode) {
++    constexpr jint contextMultiProcess = 1 << 2;
++    if (mode & contextMultiProcess) {
++        mode = (mode & ~contextMultiProcess) | MMKV_MULTI_PROCESS;
+     }
++    return static_cast<MMKVMode>(mode);
+ }
+ 
+ MMKV_JNI void jniInitialize_2(JNIEnv *env, jobject obj, jstring rootDir, jstring cacheDir, jint logLevel, jboolean logReDirecting) {
+     if (!rootDir) {
+         return;
+     }
+-    const char *kstr = env->GetStringUTFChars(rootDir, nullptr);
+-    if (kstr) {
++    const auto path = jstring2path(env, rootDir);
++    if (!env->ExceptionCheck()) {
+         auto logHandler = logReDirecting ? mmkvLog : nullptr;
+-        MMKV::initializeMMKV(kstr, (MMKVLogLevel) logLevel, logHandler);
+-        env->ReleaseStringUTFChars(rootDir, kstr);
+-
+-        g_android_tmpDir = jstring2string(env, cacheDir);
++        MMKV::initializeMMKV(path, static_cast<MMKVLogLevel>(logLevel), logHandler);
+     }
+ }
+ 
+@@ -305,76 +302,37 @@ MMKV_JNI jlong getMMKVWithID(JNIEnv *env, jobject, jstring mmapID, jint mode, js
+         string crypt = jstring2string(env, cryptKey);
+         if (crypt.length() > 0) {
+             if (rootPath) {
+-                string path = jstring2string(env, rootPath);
+-                kv = MMKV::mmkvWithID(str, DEFAULT_MMAP_SIZE, (MMKVMode) mode, &crypt, &path, expectedCapacity);
++                auto path = jstring2path(env, rootPath);
++                kv = MMKV::mmkvWithID(str, windowsMode(mode), &crypt, &path, expectedCapacity);
+             } else {
+-                kv = MMKV::mmkvWithID(str, DEFAULT_MMAP_SIZE, (MMKVMode) mode, &crypt, nullptr, expectedCapacity);
++                kv = MMKV::mmkvWithID(str, windowsMode(mode), &crypt, nullptr, expectedCapacity);
+             }
+             done = true;
+         }
+     }
+     if (!done) {
+         if (rootPath) {
+-            string path = jstring2string(env, rootPath);
+-            kv = MMKV::mmkvWithID(str, DEFAULT_MMAP_SIZE, (MMKVMode) mode, nullptr, &path, expectedCapacity);
++            auto path = jstring2path(env, rootPath);
++            kv = MMKV::mmkvWithID(str, windowsMode(mode), nullptr, &path, expectedCapacity);
+         } else {
+-            kv = MMKV::mmkvWithID(str, DEFAULT_MMAP_SIZE, (MMKVMode) mode, nullptr, nullptr, expectedCapacity);
++            kv = MMKV::mmkvWithID(str, windowsMode(mode), nullptr, nullptr, expectedCapacity);
+         }
+     }
+ 
+     return (jlong) kv;
+ }
+ 
+-MMKV_JNI jlong getMMKVWithIDAndSize(JNIEnv *env, jobject obj, jstring mmapID, jint size, jint mode, jstring cryptKey) {
+-    MMKV *kv = nullptr;
+-    if (!mmapID || size < 0) {
+-        return (jlong) kv;
+-    }
+-    string str = jstring2string(env, mmapID);
+-
+-    if (cryptKey) {
+-        string crypt = jstring2string(env, cryptKey);
+-        if (crypt.length() > 0) {
+-            kv = MMKV::mmkvWithID(str, size, (MMKVMode) mode, &crypt);
+-        }
+-    }
+-    if (!kv) {
+-        kv = MMKV::mmkvWithID(str, size, (MMKVMode) mode, nullptr);
+-    }
+-    return (jlong) kv;
+-}
+-
+ MMKV_JNI jlong getDefaultMMKV(JNIEnv *env, jobject obj, jint mode, jstring cryptKey) {
+     MMKV *kv = nullptr;
+ 
+     if (cryptKey) {
+         string crypt = jstring2string(env, cryptKey);
+         if (crypt.length() > 0) {
+-            kv = MMKV::defaultMMKV((MMKVMode) mode, &crypt);
++            kv = MMKV::defaultMMKV(windowsMode(mode), &crypt);
+         }
+     }
+     if (!kv) {
+-        kv = MMKV::defaultMMKV((MMKVMode) mode, nullptr);
+-    }
+-
+-    return (jlong) kv;
+-}
+-
+-MMKV_JNI jlong getMMKVWithAshmemFD(JNIEnv *env, jobject obj, jstring mmapID, jint fd, jint metaFD, jstring cryptKey) {
+-    MMKV *kv = nullptr;
+-    if (!mmapID || fd < 0 || metaFD < 0) {
+-        return (jlong) kv;
+-    }
+-    string id = jstring2string(env, mmapID);
+-
+-    if (cryptKey) {
+-        string crypt = jstring2string(env, cryptKey);
+-        if (crypt.length() > 0) {
+-            kv = MMKV::mmkvWithAshmemFD(id, fd, metaFD, &crypt);
+-        }
+-    }
+-    if (!kv) {
+-        kv = MMKV::mmkvWithAshmemFD(id, fd, metaFD, nullptr);
++        kv = MMKV::defaultMMKV(windowsMode(mode), nullptr);
+     }
+ 
+     return (jlong) kv;
+@@ -388,22 +346,6 @@ MMKV_JNI jstring mmapID(JNIEnv *env, jobject instance) {
+     return nullptr;
+ }
+ 
+-MMKV_JNI jint ashmemFD(JNIEnv *env, jobject instance) {
+-    MMKV *kv = getMMKV(env, instance);
+-    if (kv) {
+-        return kv->ashmemFD();
+-    }
+-    return -1;
+-}
+-
+-MMKV_JNI jint ashmemMetaFD(JNIEnv *env, jobject instance) {
+-    MMKV *kv = getMMKV(env, instance);
+-    if (kv) {
+-        return kv->ashmemMetaFD();
+-    }
+-    return -1;
+-}
+-
+ MMKV_JNI jboolean checkProcessMode(JNIEnv *env, jobject, jlong handle) {
+     MMKV *kv = reinterpret_cast<MMKV *>(handle);
+     if (kv) {
+@@ -738,7 +680,7 @@ MMKV_JNI jboolean isFileValid(JNIEnv *env, jclass type, jstring oMmapID, jstring
+         if (!rootPath) {
+             return (jboolean) MMKV::isFileValid(mmapID, nullptr);
+         } else {
+-            auto root = jstring2string(env, rootPath);
++            auto root = jstring2path(env, rootPath);
+             return (jboolean) MMKV::isFileValid(mmapID, &root);
+         }
+     }
+@@ -751,7 +693,7 @@ MMKV_JNI jboolean removeStorage(JNIEnv *env, jclass type, jstring oMmapID, jstri
+         if (!rootPath) {
+             return (jboolean) MMKV::removeStorage(mmapID, nullptr);
+         } else {
+-            auto root = jstring2string(env, rootPath);
++            auto root = jstring2path(env, rootPath);
+             return (jboolean) MMKV::removeStorage(mmapID, &root);
+         }
+     }
+@@ -968,46 +910,46 @@ MMKV_JNI void checkContentChanged(JNIEnv *env, jobject instance) {
+ 
+ MMKV_JNI jboolean backupOne(JNIEnv *env, jobject obj, jstring mmapID, jstring dstDir, jstring rootPath) {
+     if (rootPath) {
+-        string root = jstring2string(env, rootPath);
++        auto root = jstring2path(env, rootPath);
+         if (root.length() > 0) {
+-            return (jboolean) MMKV::backupOneToDirectory(jstring2string(env, mmapID), jstring2string(env, dstDir), &root);
++            return (jboolean) MMKV::backupOneToDirectory(jstring2string(env, mmapID), jstring2path(env, dstDir), &root);
+         }
+     }
+-    return (jboolean) MMKV::backupOneToDirectory(jstring2string(env, mmapID), jstring2string(env, dstDir));
++    return (jboolean) MMKV::backupOneToDirectory(jstring2string(env, mmapID), jstring2path(env, dstDir));
+ }
+ 
+ MMKV_JNI jboolean restoreOne(JNIEnv *env, jobject obj, jstring mmapID, jstring srcDir, jstring rootPath) {
+     if (rootPath) {
+-        string root = jstring2string(env, rootPath);
++        auto root = jstring2path(env, rootPath);
+         if (root.length() > 0) {
+-            return (jboolean) MMKV::restoreOneFromDirectory(jstring2string(env, mmapID), jstring2string(env, srcDir), &root);
++            return (jboolean) MMKV::restoreOneFromDirectory(jstring2string(env, mmapID), jstring2path(env, srcDir), &root);
+         }
+     }
+-    return (jboolean) MMKV::restoreOneFromDirectory(jstring2string(env, mmapID), jstring2string(env, srcDir));
++    return (jboolean) MMKV::restoreOneFromDirectory(jstring2string(env, mmapID), jstring2path(env, srcDir));
+ }
+ 
+ MMKV_JNI jlong backupAll(JNIEnv *env, jobject obj, jstring dstDir/*, jstring rootPath*/) {
+     // historically Android mistakenly use mmapKey as mmapID
+     // makes everything tricky with customize root
+     /*if (rootPath) {
+-        string root = jstring2string(env, rootPath);
++        auto root = jstring2path(env, rootPath);
+         if (root.length() > 0) {
+-            return (jlong) MMKV::backupAllToDirectory(jstring2string(env, dstDir), &root);
++            return (jlong) MMKV::backupAllToDirectory(jstring2path(env, dstDir), &root);
+         }
+     }*/
+-    return (jlong) MMKV::backupAllToDirectory(jstring2string(env, dstDir));
++    return (jlong) MMKV::backupAllToDirectory(jstring2path(env, dstDir));
+ }
+ 
+ MMKV_JNI jlong restoreAll(JNIEnv *env, jobject obj, jstring srcDir/*, jstring rootPath*/) {
+     // historically Android mistakenly use mmapKey as mmapID
+     // makes everything tricky with customize root
+     /*if (rootPath) {
+-        string root = jstring2string(env, rootPath);
++        auto root = jstring2path(env, rootPath);
+         if (root.length() > 0) {
+-            return (jlong) MMKV::restoreAllFromDirectory(jstring2string(env, srcDir), &root);
++            return (jlong) MMKV::restoreAllFromDirectory(jstring2path(env, srcDir), &root);
+         }
+     }*/
+-    return (jlong) MMKV::restoreAllFromDirectory(jstring2string(env, srcDir));
++    return (jlong) MMKV::restoreAllFromDirectory(jstring2path(env, srcDir));
+ }
+ 
+ MMKV_JNI jboolean enableAutoExpire(JNIEnv *env, jobject instance, jint expireDuration) {
+@@ -1073,90 +1015,90 @@ MMKV_JNI void clearAllWithKeepingSpace(JNIEnv *env, jobject instance) {
+ 
+ } // namespace mmkv
+ 
+-static JNINativeMethod g_methods[] = {
+-    {"onExit", "()V", (void *) mmkv::onExit},
+-    {"cryptKey", "()Ljava/lang/String;", (void *) mmkv::cryptKey},
++static JNINativeMethod nativeMethod(const char *name, const char *signature, void *handler) {
++    // RegisterNatives reads the name and signature. JNI's struct uses char *.
++    return {const_cast<char *>(name), const_cast<char *>(signature), handler};
++}
++
++static const JNINativeMethod g_methods[] = {
++    nativeMethod("onExit", "()V", (void *) mmkv::onExit),
++    nativeMethod("cryptKey", "()Ljava/lang/String;", (void *) mmkv::cryptKey),
+ #    ifndef MMKV_DISABLE_CRYPT
+-    {"reKey", "(Ljava/lang/String;)Z", (void *) mmkv::reKey},
+-    {"checkReSetCryptKey", "(Ljava/lang/String;)V", (void *) mmkv::checkReSetCryptKey},
++    nativeMethod("reKey", "(Ljava/lang/String;)Z", (void *) mmkv::reKey),
++    nativeMethod("checkReSetCryptKey", "(Ljava/lang/String;)V", (void *) mmkv::checkReSetCryptKey),
+ #    endif
+-    {"pageSize", "()I", (void *) mmkv::pageSize},
+-    {"mmapID", "()Ljava/lang/String;", (void *) mmkv::mmapID},
+-    {"version", "()Ljava/lang/String;", (void *) mmkv::version},
+-    {"lock", "()V", (void *) mmkv::lock},
+-    {"unlock", "()V", (void *) mmkv::unlock},
+-    {"tryLock", "()Z", (void *) mmkv::tryLock},
+-    {"allKeys", "(JZ)[Ljava/lang/String;", (void *) mmkv::allKeys},
+-    {"removeValuesForKeys", "([Ljava/lang/String;)V", (void *) mmkv::removeValuesForKeys},
+-    {"clearAll", "()V", (void *) mmkv::clearAll},
+-    {"trim", "()V", (void *) mmkv::trim},
+-    {"close", "()V", (void *) mmkv::close},
+-    {"clearMemoryCache", "()V", (void *) mmkv::clearMemoryCache},
+-    {"sync", "(Z)V", (void *) mmkv::sync},
+-    {"isFileValid", "(Ljava/lang/String;Ljava/lang/String;)Z", (void *) mmkv::isFileValid},
+-    {"removeStorage", "(Ljava/lang/String;Ljava/lang/String;)Z", (void *) mmkv::removeStorage},
+-    {"ashmemFD", "()I", (void *) mmkv::ashmemFD},
+-    {"ashmemMetaFD", "()I", (void *) mmkv::ashmemMetaFD},
+-    //{"jniInitialize", "(Ljava/lang/String;Ljava/lang/String;I)V", (void *) mmkv::jniInitialize},
+-    {"jniInitialize", "(Ljava/lang/String;Ljava/lang/String;IZ)V", (void *) mmkv::jniInitialize_2},
+-    {"getMMKVWithID", "(Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;J)J", (void *) mmkv::getMMKVWithID},
+-    {"getMMKVWithIDAndSize", "(Ljava/lang/String;IILjava/lang/String;)J", (void *) mmkv::getMMKVWithIDAndSize},
+-    {"getDefaultMMKV", "(ILjava/lang/String;)J", (void *) mmkv::getDefaultMMKV},
+-    {"getMMKVWithAshmemFD", "(Ljava/lang/String;IILjava/lang/String;)J", (void *) mmkv::getMMKVWithAshmemFD},
+-    {"encodeBool", "(JLjava/lang/String;Z)Z", (void *) mmkv::encodeBool},
+-    {"encodeBool_2", "(JLjava/lang/String;ZI)Z", (void *) mmkv::encodeBool_2},
+-    {"decodeBool", "(JLjava/lang/String;Z)Z", (void *) mmkv::decodeBool},
+-    {"encodeInt", "(JLjava/lang/String;I)Z", (void *) mmkv::encodeInt},
+-    {"encodeInt_2", "(JLjava/lang/String;II)Z", (void *) mmkv::encodeInt_2},
+-    {"decodeInt", "(JLjava/lang/String;I)I", (void *) mmkv::decodeInt},
+-    {"encodeLong", "(JLjava/lang/String;J)Z", (void *) mmkv::encodeLong},
+-    {"encodeLong_2", "(JLjava/lang/String;JI)Z", (void *) mmkv::encodeLong_2},
+-    {"decodeLong", "(JLjava/lang/String;J)J", (void *) mmkv::decodeLong},
+-    {"encodeFloat", "(JLjava/lang/String;F)Z", (void *) mmkv::encodeFloat},
+-    {"encodeFloat_2", "(JLjava/lang/String;FI)Z", (void *) mmkv::encodeFloat_2},
+-    {"decodeFloat", "(JLjava/lang/String;F)F", (void *) mmkv::decodeFloat},
+-    {"encodeDouble", "(JLjava/lang/String;D)Z", (void *) mmkv::encodeDouble},
+-    {"encodeDouble_2", "(JLjava/lang/String;DI)Z", (void *) mmkv::encodeDouble_2},
+-    {"decodeDouble", "(JLjava/lang/String;D)D", (void *) mmkv::decodeDouble},
+-    {"encodeString", "(JLjava/lang/String;Ljava/lang/String;)Z", (void *) mmkv::encodeString},
+-    {"encodeString_2", "(JLjava/lang/String;Ljava/lang/String;I)Z", (void *) mmkv::encodeString_2},
+-    {"decodeString", "(JLjava/lang/String;Ljava/lang/String;)Ljava/lang/String;", (void *) mmkv::decodeString},
+-    {"encodeSet", "(JLjava/lang/String;[Ljava/lang/String;)Z", (void *) mmkv::encodeSet},
+-    {"encodeSet_2", "(JLjava/lang/String;[Ljava/lang/String;I)Z", (void *) mmkv::encodeSet_2},
+-    {"decodeStringSet", "(JLjava/lang/String;)[Ljava/lang/String;", (void *) mmkv::decodeStringSet},
+-    {"encodeBytes", "(JLjava/lang/String;[B)Z", (void *) mmkv::encodeBytes},
+-    {"encodeBytes_2", "(JLjava/lang/String;[BI)Z", (void *) mmkv::encodeBytes_2},
+-    {"decodeBytes", "(JLjava/lang/String;)[B", (void *) mmkv::decodeBytes},
+-    {"containsKey", "(JLjava/lang/String;)Z", (void *) mmkv::containsKey},
+-    {"count", "(JZ)J", (void *) mmkv::count},
+-    {"totalSize", "(J)J", (void *) mmkv::totalSize},
+-    {"actualSize", "(J)J", (void *) mmkv::actualSize},
+-    {"removeValueForKey", "(JLjava/lang/String;)V", (void *) mmkv::removeValueForKey},
+-    {"valueSize", "(JLjava/lang/String;Z)I", (void *) mmkv::valueSize},
+-    {"setLogLevel", "(I)V", (void *) mmkv::setLogLevel},
+-    {"setCallbackHandler", "(ZZ)V", (void *) mmkv::setCallbackHandler},
+-    {"createNB", "(I)J", (void *) mmkv::createNB},
+-    {"destroyNB", "(JI)V", (void *) mmkv::destroyNB},
+-    {"writeValueToNB", "(JLjava/lang/String;JI)I", (void *) mmkv::writeValueToNB},
+-    {"setWantsContentChangeNotify", "(Z)V", (void *) mmkv::setWantsContentChangeNotify},
+-    {"checkContentChangedByOuterProcess", "()V", (void *) mmkv::checkContentChanged},
+-    {"checkProcessMode", "(J)Z", (void *) mmkv::checkProcessMode},
+-    {"backupOneToDirectory", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z", (void *) mmkv::backupOne},
+-    {"restoreOneMMKVFromDirectory", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z", (void *) mmkv::restoreOne},
+-    {"backupAllToDirectory", "(Ljava/lang/String;)J", (void *) mmkv::backupAll},
+-    {"restoreAllFromDirectory", "(Ljava/lang/String;)J", (void *) mmkv::restoreAll},
+-    {"enableAutoKeyExpire", "(I)Z", (void *) mmkv::enableAutoExpire},
+-    {"disableAutoKeyExpire", "()Z", (void *) mmkv::disableAutoExpire},
+-    {"nativeEnableCompareBeforeSet", "()V", (void *) mmkv::enableCompareBeforeSet},
+-    {"disableCompareBeforeSet", "()V", (void *) mmkv::disableCompareBeforeSet},
+-    {"isCompareBeforeSetEnabled", "()Z", (void *) mmkv::isCompareBeforeSetEnabled},
+-    {"isEncryptionEnabled", "()Z", (void *) mmkv::isEncryptionEnabled},
+-    {"isExpirationEnabled", "()Z", (void *) mmkv::isExpirationEnabled},
+-    {"clearAllWithKeepingSpace", "()V", (void *) mmkv::clearAllWithKeepingSpace},
++    nativeMethod("pageSize", "()I", (void *) mmkv::pageSize),
++    nativeMethod("mmapID", "()Ljava/lang/String;", (void *) mmkv::mmapID),
++    nativeMethod("version", "()Ljava/lang/String;", (void *) mmkv::version),
++    nativeMethod("lock", "()V", (void *) mmkv::lock),
++    nativeMethod("unlock", "()V", (void *) mmkv::unlock),
++    nativeMethod("tryLock", "()Z", (void *) mmkv::tryLock),
++    nativeMethod("allKeys", "(JZ)[Ljava/lang/String;", (void *) mmkv::allKeys),
++    nativeMethod("removeValuesForKeys", "([Ljava/lang/String;)V", (void *) mmkv::removeValuesForKeys),
++    nativeMethod("clearAll", "()V", (void *) mmkv::clearAll),
++    nativeMethod("trim", "()V", (void *) mmkv::trim),
++    nativeMethod("close", "()V", (void *) mmkv::close),
++    nativeMethod("clearMemoryCache", "()V", (void *) mmkv::clearMemoryCache),
++    nativeMethod("sync", "(Z)V", (void *) mmkv::sync),
++    nativeMethod("isFileValid", "(Ljava/lang/String;Ljava/lang/String;)Z", (void *) mmkv::isFileValid),
++    nativeMethod("removeStorage", "(Ljava/lang/String;Ljava/lang/String;)Z", (void *) mmkv::removeStorage),
++    nativeMethod("jniInitialize", "(Ljava/lang/String;Ljava/lang/String;IZ)V", (void *) mmkv::jniInitialize_2),
++    nativeMethod("getMMKVWithID", "(Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;J)J", (void *) mmkv::getMMKVWithID),
++    nativeMethod("getDefaultMMKV", "(ILjava/lang/String;)J", (void *) mmkv::getDefaultMMKV),
++    nativeMethod("encodeBool", "(JLjava/lang/String;Z)Z", (void *) mmkv::encodeBool),
++    nativeMethod("encodeBool_2", "(JLjava/lang/String;ZI)Z", (void *) mmkv::encodeBool_2),
++    nativeMethod("decodeBool", "(JLjava/lang/String;Z)Z", (void *) mmkv::decodeBool),
++    nativeMethod("encodeInt", "(JLjava/lang/String;I)Z", (void *) mmkv::encodeInt),
++    nativeMethod("encodeInt_2", "(JLjava/lang/String;II)Z", (void *) mmkv::encodeInt_2),
++    nativeMethod("decodeInt", "(JLjava/lang/String;I)I", (void *) mmkv::decodeInt),
++    nativeMethod("encodeLong", "(JLjava/lang/String;J)Z", (void *) mmkv::encodeLong),
++    nativeMethod("encodeLong_2", "(JLjava/lang/String;JI)Z", (void *) mmkv::encodeLong_2),
++    nativeMethod("decodeLong", "(JLjava/lang/String;J)J", (void *) mmkv::decodeLong),
++    nativeMethod("encodeFloat", "(JLjava/lang/String;F)Z", (void *) mmkv::encodeFloat),
++    nativeMethod("encodeFloat_2", "(JLjava/lang/String;FI)Z", (void *) mmkv::encodeFloat_2),
++    nativeMethod("decodeFloat", "(JLjava/lang/String;F)F", (void *) mmkv::decodeFloat),
++    nativeMethod("encodeDouble", "(JLjava/lang/String;D)Z", (void *) mmkv::encodeDouble),
++    nativeMethod("encodeDouble_2", "(JLjava/lang/String;DI)Z", (void *) mmkv::encodeDouble_2),
++    nativeMethod("decodeDouble", "(JLjava/lang/String;D)D", (void *) mmkv::decodeDouble),
++    nativeMethod("encodeString", "(JLjava/lang/String;Ljava/lang/String;)Z", (void *) mmkv::encodeString),
++    nativeMethod("encodeString_2", "(JLjava/lang/String;Ljava/lang/String;I)Z", (void *) mmkv::encodeString_2),
++    nativeMethod("decodeString", "(JLjava/lang/String;Ljava/lang/String;)Ljava/lang/String;", (void *) mmkv::decodeString),
++    nativeMethod("encodeSet", "(JLjava/lang/String;[Ljava/lang/String;)Z", (void *) mmkv::encodeSet),
++    nativeMethod("encodeSet_2", "(JLjava/lang/String;[Ljava/lang/String;I)Z", (void *) mmkv::encodeSet_2),
++    nativeMethod("decodeStringSet", "(JLjava/lang/String;)[Ljava/lang/String;", (void *) mmkv::decodeStringSet),
++    nativeMethod("encodeBytes", "(JLjava/lang/String;[B)Z", (void *) mmkv::encodeBytes),
++    nativeMethod("encodeBytes_2", "(JLjava/lang/String;[BI)Z", (void *) mmkv::encodeBytes_2),
++    nativeMethod("decodeBytes", "(JLjava/lang/String;)[B", (void *) mmkv::decodeBytes),
++    nativeMethod("containsKey", "(JLjava/lang/String;)Z", (void *) mmkv::containsKey),
++    nativeMethod("count", "(JZ)J", (void *) mmkv::count),
++    nativeMethod("totalSize", "(J)J", (void *) mmkv::totalSize),
++    nativeMethod("actualSize", "(J)J", (void *) mmkv::actualSize),
++    nativeMethod("removeValueForKey", "(JLjava/lang/String;)V", (void *) mmkv::removeValueForKey),
++    nativeMethod("valueSize", "(JLjava/lang/String;Z)I", (void *) mmkv::valueSize),
++    nativeMethod("setLogLevel", "(I)V", (void *) mmkv::setLogLevel),
++    nativeMethod("setCallbackHandler", "(ZZ)V", (void *) mmkv::setCallbackHandler),
++    nativeMethod("createNB", "(I)J", (void *) mmkv::createNB),
++    nativeMethod("destroyNB", "(JI)V", (void *) mmkv::destroyNB),
++    nativeMethod("writeValueToNB", "(JLjava/lang/String;JI)I", (void *) mmkv::writeValueToNB),
++    nativeMethod("setWantsContentChangeNotify", "(Z)V", (void *) mmkv::setWantsContentChangeNotify),
++    nativeMethod("checkContentChangedByOuterProcess", "()V", (void *) mmkv::checkContentChanged),
++    nativeMethod("checkProcessMode", "(J)Z", (void *) mmkv::checkProcessMode),
++    nativeMethod("backupOneToDirectory", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z", (void *) mmkv::backupOne),
++    nativeMethod("restoreOneMMKVFromDirectory", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z", (void *) mmkv::restoreOne),
++    nativeMethod("backupAllToDirectory", "(Ljava/lang/String;)J", (void *) mmkv::backupAll),
++    nativeMethod("restoreAllFromDirectory", "(Ljava/lang/String;)J", (void *) mmkv::restoreAll),
++    nativeMethod("enableAutoKeyExpire", "(I)Z", (void *) mmkv::enableAutoExpire),
++    nativeMethod("disableAutoKeyExpire", "()Z", (void *) mmkv::disableAutoExpire),
++    nativeMethod("nativeEnableCompareBeforeSet", "()V", (void *) mmkv::enableCompareBeforeSet),
++    nativeMethod("disableCompareBeforeSet", "()V", (void *) mmkv::disableCompareBeforeSet),
++    nativeMethod("isCompareBeforeSetEnabled", "()Z", (void *) mmkv::isCompareBeforeSetEnabled),
++    nativeMethod("isEncryptionEnabled", "()Z", (void *) mmkv::isEncryptionEnabled),
++    nativeMethod("isExpirationEnabled", "()Z", (void *) mmkv::isExpirationEnabled),
++    nativeMethod("clearAllWithKeepingSpace", "()V", (void *) mmkv::clearAllWithKeepingSpace),
+ };
+ 
+ static int registerNativeMethods(JNIEnv *env, jclass cls) {
+     return env->RegisterNatives(cls, g_methods, sizeof(g_methods) / sizeof(g_methods[0]));
+ }
+ 
+-#endif // MMKV_ANDROID
++#endif // MMKV_WIN32
+diff --git a/Core/MMKV.cpp b/Core/MMKV.cpp
+index c5816e0..d9dc909 100644
+--- a/Core/MMKV.cpp
++++ b/Core/MMKV.cpp
+@@ -135,6 +135,11 @@ MMKV::~MMKV() {
+ #endif
+     delete m_file;
+     delete m_metaFile;
++#ifdef MMKV_WIN32
++    if (m_modeFile != INVALID_HANDLE_VALUE) {
++        CloseHandle(m_modeFile);
++    }
++#endif
+     delete m_metaInfo;
+     delete m_lock;
+     delete m_fileLock;
+@@ -149,6 +154,48 @@ MMKV::~MMKV() {
+     MMKVInfo("destruct [%s]", m_mmapID.c_str());
+ }
+ 
++#ifdef MMKV_WIN32
++bool MMKV::checkProcessMode() {
++    SCOPED_LOCK(m_lock);
++    if (m_modeFile != INVALID_HANDLE_VALUE) {
++        return true;
++    }
++    if (!m_file->isFileValid() || !m_metaFile->isFileValid()) {
++        return false;
++    }
++
++    // Byte zero serializes mode registration. Each mode holds a shared lock
++    // on its own byte, and checks that the opposite byte can be locked exclusively.
++    const MMKVPath_t path = m_crcPath + L".mode";
++    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
++                             FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
++                             FILE_ATTRIBUTE_NORMAL, nullptr);
++    if (file == INVALID_HANDLE_VALUE) {
++        return false;
++    }
++    OVERLAPPED registration{}, own{}, opposite{};
++    own.Offset = m_isInterProcess ? 2 : 1;
++    opposite.Offset = m_isInterProcess ? 1 : 2;
++    if (!LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &registration)) {
++        CloseHandle(file);
++        return false;
++    }
++    const bool compatible = LockFileEx(file, LOCKFILE_FAIL_IMMEDIATELY | LOCKFILE_EXCLUSIVE_LOCK,
++                                       0, 1, 0, &opposite) != FALSE;
++    bool locked = false;
++    if (compatible) {
++        locked = UnlockFileEx(file, 0, 1, 0, &opposite) &&
++                 LockFileEx(file, LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &own);
++    }
++    if (!UnlockFileEx(file, 0, 1, 0, &registration) || !locked) {
++        CloseHandle(file);
++        return false;
++    }
++    m_modeFile = file;
++    return true;
++}
++#endif
++
+ MMKV *MMKV::defaultMMKV(MMKVMode mode, string *cryptKey) {
+ #ifndef MMKV_ANDROID
+     return mmkvWithID(DEFAULT_MMAP_ID, mode, cryptKey);
+@@ -241,6 +288,11 @@ MMKV *MMKV::mmkvWithID(const string &mmapID, MMKVMode mode, string *cryptKey, MM
+     auto itr = g_instanceDic->find(mmapKey);
+     if (itr != g_instanceDic->end()) {
+         MMKV *kv = itr->second;
++#ifdef MMKV_WIN32
++        if (kv->m_isInterProcess != ((mode & MMKV_MULTI_PROCESS) != 0)) {
++            return nullptr;
++        }
++#endif
+         return kv;
+     }
+ 
+diff --git a/Core/MMKV.h b/Core/MMKV.h
+index 66ee004..d774bf5 100644
+--- a/Core/MMKV.h
++++ b/Core/MMKV.h
+@@ -129,6 +129,9 @@ class MMKV {
+     mmkv::FileLock *m_fileLock;
+     mmkv::InterProcessLock *m_sharedProcessLock;
+     mmkv::InterProcessLock *m_exclusiveProcessLock;
++#ifdef MMKV_WIN32
++    HANDLE m_modeFile = INVALID_HANDLE_VALUE;
++#endif
+ 
+     bool m_enableKeyExpire = false;
+     uint32_t m_expiredInSeconds = ExpireNever;
+@@ -244,6 +247,9 @@ public:
+ 
+     // a generic purpose instance
+     static MMKV *defaultMMKV(MMKVMode mode = MMKV_SINGLE_PROCESS, std::string *cryptKey = nullptr);
++#ifdef MMKV_WIN32
++    bool checkProcessMode();
++#endif
+ 
+ #ifndef MMKV_ANDROID
+ 

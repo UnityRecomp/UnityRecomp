@@ -19,6 +19,7 @@ from elf_functions import Image
 def main():
     so, table_path, out_path = sys.argv[1:4]
     only = sys.argv[sys.argv.index("--section") + 1] if "--section" in sys.argv else None
+    module_rtti = "--module-rtti" in sys.argv
     img = Image(so)
     e = img.elf
     # pointer-sized slots filled by relocations (the typeinfo table entries
@@ -112,14 +113,22 @@ def main():
                         cleanup = True
                     elif filt > 0:
                         size = {0x03: 4, 0x0B: 4, 0x00: 8, 0x04: 8, 0x0C: 8}[tt_enc & 0x0F]
-                        tinfo, _ = read_encoded(tt_enc, tt_base - filt * size)
+                        type_entry = tt_base - filt * size
+                        tinfo, _ = read_encoded(tt_enc, type_entry)
+                        encoded, _ = read_encoded(tt_enc & 0x0f, type_entry)
+                        rtti = None
+                        if encoded:
+                            address, _ = read_encoded(tt_enc & 0x7f, type_entry)
+                            rtti = dict(address=address, indirect=bool(tt_enc & 0x80))
+                        elif module_rtti:
+                            tinfo = 0
                         if isinstance(tinfo, tuple):
                             name = tinfo[1]
                             tinfo = 0xFFFF0000 + (hash(name) & 0xFFFF)  # imported typeinfo: keep distinct
                             type_names[tinfo] = name
                         elif tinfo in names_by_addr:
                             type_names[tinfo] = names_by_addr[tinfo]
-                        catches.append({"selector": filt, "type": tinfo})
+                        catches.append({"selector": filt, "type": tinfo, "rtti": rtti})
                         type_counts[tinfo] += 1
                     if disp == 0:
                         break

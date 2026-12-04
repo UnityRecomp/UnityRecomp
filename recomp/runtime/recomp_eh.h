@@ -6,6 +6,7 @@
 // expects (exception object, selector) before jumping to it.
 
 #include "recomp_ctx.h"
+#include <memory>
 
 struct Il2CppException;
 
@@ -19,6 +20,12 @@ struct Il2CppExceptionWrapper
 
 namespace recomp
 {
+    struct TranslatedCppException
+    {
+        std::shared_ptr<void> object;
+        uint64_t rtti, destructor;
+    };
+
     // Callee-saved state of a frame at a protected call. Unwinding restores
     // these before the landing pad runs; recompiled frames skipped by a C++
     // exception never run their epilogues, so the catching frame restores
@@ -54,6 +61,13 @@ namespace recomp
     void LandingCatchAll(Ctx& c, int selector);
     // cleanup only: the landing pad runs destructors, then _Unwind_Resume
     void LandingCleanup(Ctx& c);
+    [[noreturn]] void ResumeTranslatedException(Ctx& c);
+    uint64_t TranslatedRtti(uint64_t offset, bool indirect);
+    void LandingTranslatedCatch(Ctx&, const TranslatedCppException&, int selector);
+    void AllocateTranslatedCppException(Ctx&);
+    [[noreturn]] void ThrowTranslatedCppException(Ctx&);
+    void BeginTranslatedCppCatch(Ctx&);
+    void EndTranslatedCppCatch(Ctx&);
 
     void RegisterExceptionImports();
 }

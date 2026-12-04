@@ -1,6 +1,7 @@
 """Android compatibility layer for one game (dur.bat jvm GAME):
 
-  layer 1  the installed JDK runs UnityEngine.AndroidJNI in-process (recomp/jni)
+  layer 1  a JDK 21 runtime inside the game folder runs UnityEngine.AndroidJNI
+           in-process (recomp/jni); tools/jdk.py finds or downloads the JDK
   layer 2  the APK's own Java code: classes*.dex converted to jars with dex2jar
            (pxb1988/dex2jar release, GitHub), read from the original APK only
   layer 3  the Android framework for the JVM: Robolectric's android-all jar
@@ -12,16 +13,21 @@ the VM inside run/GAME/java/home, so the test copy keeps its data to itself.
 
 usage: python -I java_runtime.py GAME [--no-framework] [--no-apk]
 """
-import json, os, shutil, subprocess, sys, urllib.request, zipfile
+import json, os, shutil, subprocess, sys, tempfile, urllib.request, zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
-from jdk import find_jdk
+from jdk import ensure_jdk, game_runtime
 
 DEX2JAR = ("https://github.com/pxb1988/dex2jar/releases/download/v2.4/dex-tools-v2.4.zip", "dex-tools-v2.4")
 ANDROID_ALL = ("https://repo1.maven.org/maven2/org/robolectric/android-all/14-robolectric-10818077/"
                "android-all-14-robolectric-10818077.jar")
+
+
+# Robolectric 4.18.1 libandroidfw port + dependencies (Maven Central), for the resources natives
+ROBOLECTRIC_DEPS = ("resources-4.18.1.jar", "utils-4.18.1.jar", "pluginapi-4.18.1.jar", "guava-33.7.2-jre.jar")
+ASM_JAR = "asm-9.11.1.jar"
 
 
 def download(url, dest):
@@ -103,35 +109,119 @@ def android_properties(jar_name, path):
             f.write("%s=%s\n" % (k, v))
 
 
+# Framework classes whose abstract methods the host implements or reports (generated
+# by recomp/jni/java_gen StubGen against the android-all jar actually used)
+GENERATED_BASES = (("android.content.Context", "android.content.DurUnimplementedContext"),
+                   ("android.content.pm.PackageManager", "android.content.pm.DurPackageManagerBase"),
+                   # binder services of the host (HostServiceManager): AIDL Stub classes
+                   ("android.os.IServiceManager$Stub", "dur.android.gen.DurServiceManagerBase"),
+                   ("android.os.storage.IStorageManager$Stub", "dur.android.gen.DurStorageManagerBase"),
+                   ("android.app.usage.IStorageStatsManager$Stub", "dur.android.gen.DurStorageStatsManagerBase"),
+                   ("android.content.pm.IPackageManager$Stub", "dur.android.gen.DurIPackageManagerBase"))
+
+
 def build_host_jar(jdk, android_jar, out_jar):
-    """dur.android host classes (recomp/jni/java), compiled against android-all."""
+    """dur.android host classes (recomp/jni/java), compiled against android-all,
+    with the generated bases (every abstract framework method reports itself)."""
     src = os.path.join(ROOT, "recomp", "jni", "java")
+    gen_src = os.path.join(ROOT, "recomp", "jni", "java_gen")
     javas = [os.path.join(dp, f) for dp, _, fs in os.walk(src) for f in fs if f.endswith(".java")]
-    newest = max(os.path.getmtime(j) for j in javas)
+    gens = [os.path.join(dp, f) for dp, _, fs in os.walk(gen_src) for f in fs if f.endswith(".java")]
+    deps = [os.path.join(ROOT, "downloads", f) for f in ROBOLECTRIC_DEPS]
+    asm = os.path.join(ROOT, "downloads", ASM_JAR)
+    missing = [d for d in deps + [asm] if not os.path.isfile(d)]
+    if missing:
+        raise SystemExit("Dependências Java ausentes: " + ", ".join(missing))
+    newest = max(os.path.getmtime(j) for j in javas + gens + deps + [asm, android_jar, os.path.abspath(__file__)])
     if os.path.exists(out_jar) and os.path.getmtime(out_jar) >= newest:
         return
-    classes = os.path.join(ROOT, "build", "android_host_classes")
-    shutil.rmtree(classes, ignore_errors=True)
-    subprocess.run([os.path.join(jdk, "bin", "javac.exe"), "-encoding", "UTF-8", "-nowarn", "-cp", android_jar,
-                    "-d", classes] + javas, check=True)
-    subprocess.run([os.path.join(jdk, "bin", "jar.exe"), "cf", out_jar, "-C", classes, "."], check=True)
+    javac = os.path.join(jdk, "bin", "javac.exe")
+    java = os.path.join(jdk, "bin", "java.exe")
+    jar = os.path.join(jdk, "bin", "jar.exe")
+    with tempfile.TemporaryDirectory(prefix="android-host-", dir=os.path.dirname(out_jar)) as build:
+        classes, gen_classes, generated = (os.path.join(build, d) for d in ("classes", "gen_classes", "generated"))
+        subprocess.run([javac, "-encoding", "UTF-8", "-nowarn", "-cp", asm, "-d", gen_classes] + gens, check=True)
+        args = [x for pair in GENERATED_BASES for x in pair]
+        subprocess.run([java, "-cp", os.pathsep.join([gen_classes, android_jar]),
+                        "dur.android.gen.StubGen", generated] + args, check=True)
+        javas += [os.path.join(dp, f) for dp, _, fs in os.walk(generated) for f in fs if f.endswith(".java")]
+        subprocess.run([javac, "-encoding", "UTF-8", "-nowarn", "-proc:none",
+                        "-cp", os.pathsep.join([android_jar] + deps), "-d", classes] + javas, check=True)
+        subprocess.run([java, "-cp", os.pathsep.join([gen_classes, asm]), "dur.android.gen.ResourceBindings",
+                        android_jar, classes], check=True)
+        tmp = os.path.join(build, "host.jar")
+        subprocess.run([jar, "cf", tmp, "-C", classes, "."], check=True)
+        os.replace(tmp, out_jar)
     print("host do framework Android compilado:", out_jar)
 
 
+def android_path_jars(jdk, apk_jars, out_dir):
+    """The APK's dex JARs with java.io.File's separator-dependent members linked to
+    dur.android.AndroidPaths ('/' as on Android: zip entry and asset names built
+    with File stay valid on Windows). java_gen AndroidPathsRewriter; the dex2jar
+    output is kept as is. Returns the rewritten JARs, in the same order."""
+    source = os.path.join(ROOT, "recomp", "jni", "java_gen", "dur", "android", "gen", "AndroidPathsRewriter.java")
+    asm = os.path.join(ROOT, "downloads", ASM_JAR)
+    os.makedirs(out_dir, exist_ok=True)
+    outs = [os.path.join(out_dir, os.path.basename(j)) for j in apk_jars]
+    stale = [(j, o) for j, o in zip(apk_jars, outs) if not os.path.exists(o) or
+             os.path.getmtime(o) < max(os.path.getmtime(j), os.path.getmtime(source), os.path.getmtime(asm))]
+    if stale:
+        with tempfile.TemporaryDirectory(prefix="android-paths-") as work:
+            subprocess.run([os.path.join(jdk, "bin", "javac.exe"), "-encoding", "UTF-8", "-cp", asm, "-d", work, source],
+                           check=True)
+            for j, o in stale:
+                subprocess.run([os.path.join(jdk, "bin", "java.exe"), "-cp", os.pathsep.join([work, asm]),
+                                "dur.android.gen.AndroidPathsRewriter", j, o], check=True)
+    return outs
+
+
+def write_app_json(g, path):
+    """java/app.json: what the app's manifest declares (HostApp / HostPackageManager)."""
+    import android_manifest
+    apk, _ = apk_with_dex(g)
+    info = android_manifest.apk_app_info(apk)
+    info["apk"] = os.path.abspath(apk)
+    json.dump(info, open(path, "w", encoding="utf-8"), indent=1, ensure_ascii=False, default=str)
+    return info
+
+
+def _dex_names(z):
+    return sorted((n for n in z.namelist() if "/" not in n and n.startswith("classes") and n.endswith(".dex")),
+                  key=lambda n: int(n[7:-4] or 1))
+
+
 def apk_with_dex(game_dir):
-    """The original APK that holds classes*.dex (the base APK next to a split)."""
+    """The original APK that holds classes*.dex: the APK itself, the base APK next
+    to a split, or the base APK inside an XAPK/APKS bundle (extracted, read only,
+    to build/GAME/apks)."""
     src = open(os.path.join(game_dir, "origem.txt"), encoding="utf-8").read().strip()
     cands = [src]
     if src.lower().endswith(".apk"):
         folder = os.path.dirname(src)
         cands += [os.path.join(folder, f) for f in sorted(os.listdir(folder)) if f.lower().endswith(".apk")]
     for c in cands:
-        if os.path.exists(c) and zipfile.is_zipfile(c):
-            with zipfile.ZipFile(c) as z:
-                dex = sorted((n for n in z.namelist() if "/" not in n and n.startswith("classes") and n.endswith(".dex")),
-                             key=lambda n: int(n[7:-4] or 1))
+        if not (os.path.exists(c) and zipfile.is_zipfile(c)):
+            continue
+        with zipfile.ZipFile(c) as z:
+            dex = _dex_names(z)
+            if dex:
+                return c, dex
+            inner = [n for n in z.namelist() if n.lower().endswith(".apk")]
+            # the base APK first (the split configs carry no code)
+            inner.sort(key=lambda n: (os.path.basename(n).startswith("config."), -z.getinfo(n).file_size))
+            out = os.path.join(ROOT, "build", os.path.basename(game_dir), "apks")
+            for n in inner:
+                dst = os.path.join(out, os.path.basename(n))
+                if not (os.path.exists(dst) and os.path.getsize(dst) == z.getinfo(n).file_size):
+                    os.makedirs(out, exist_ok=True)
+                    with z.open(n) as i, open(dst + ".part", "wb") as o:
+                        shutil.copyfileobj(i, o, 1 << 20)
+                    os.replace(dst + ".part", dst)
+                with zipfile.ZipFile(dst) as zi:
+                    dex = _dex_names(zi)
                 if dex:
-                    return c, dex
+                    return dst, dex
     raise SystemExit("nenhum APK com classes*.dex a partir de " + src)
 
 
@@ -141,9 +231,7 @@ def main():
     run = os.path.join(ROOT, "run", game)
     if not os.path.exists(os.path.join(run, game + ".exe")):
         raise SystemExit("rode antes: dur.bat dados " + game)
-    jdk = find_jdk()
-    if not jdk:
-        raise SystemExit("JDK 17+ não encontrado (instale um ou defina DUR_JDK)")
+    jdk = ensure_jdk()  # an installed JDK 17+, or the official OpenJDK 21 zip into ext/
     dl = os.path.join(ROOT, "downloads")
     jdir = os.path.join(run, "java")
     os.makedirs(jdir, exist_ok=True)
@@ -159,15 +247,19 @@ def main():
         host = os.path.join(jdir, "unityrecomp-android-host.jar")
         build_host_jar(jdk, dst, host)
         classpath += [os.path.relpath(host, run), os.path.relpath(dst, run)]
+        for dep in ROBOLECTRIC_DEPS:
+            local = os.path.join(jdir, "android", dep)
+            source = os.path.join(dl, dep)
+            if not os.path.isfile(local) or os.path.getmtime(local) != os.path.getmtime(source):
+                shutil.copy2(source, local)
+            classpath.append(os.path.relpath(local, run))
         android_properties(os.path.basename(dst), os.path.join(jdir, "android.properties"))
-        mf = os.path.join(g, "apk", "AndroidManifest.xml")
-        if os.path.exists(mf):
-            package = manifest_package(open(mf, "rb").read())
-        if not package:
-            apk, _ = apk_with_dex(g)
-            with zipfile.ZipFile(apk) as zf:
-                package = manifest_package(zf.read("AndroidManifest.xml"))
-        print("pacote Android:", package)
+        # the manifest of the APK that has the code (a split's own manifest declares no app)
+        info = write_app_json(g, os.path.join(jdir, "app.json"))
+        package = info["package"]
+        print("pacote Android: %s %s (%s), minSdk %s, targetSdk %s, %d meta-data, %d permissões" % (
+            package, info["versionName"], info["versionCode"], info["minSdk"], info["targetSdk"],
+            len(info["meta"]), len(info["permissions"])))
 
     if "--no-apk" not in sys.argv:
         url, name = DEX2JAR
@@ -183,10 +275,11 @@ def main():
         work = os.path.join(ROOT, "build", game, "dex")
         os.makedirs(work, exist_ok=True)
         env = dict(os.environ, JAVA_HOME=jdk, PATH=os.path.join(jdk, "bin") + os.pathsep + os.environ.get("PATH", ""))
+        apk_jars = []
         with zipfile.ZipFile(apk) as zf:
             for n in dexes:
                 jar = os.path.join(out, n[:-4] + ".jar")
-                classpath.append(os.path.relpath(jar, run))
+                apk_jars.append(jar)
                 if os.path.exists(jar):
                     continue
                 dex = os.path.join(work, n)
@@ -202,9 +295,13 @@ def main():
                 if errs:
                     print("  avisos do dex2jar: %d (detalhes em %s.log)" % (len(errs), jar))
                     open(jar + ".log", "w", encoding="utf-8").write(r.stdout + r.stderr)
+        # with the framework host only: the rewritten classes call dur.android.AndroidPaths
+        loaded = android_path_jars(jdk, apk_jars, os.path.join(jdir, "apk-android")) if package else apk_jars
+        classpath += [os.path.relpath(j, run) for j in loaded]
 
     cfg = ["# Android compatibility layer (tools/java_runtime.py)",
-           "jvm=" + os.path.join(jdk, "bin", "server", "jvm.dll"),
+           # the game folder's own Java runtime (jlink of the JDK): no Java install needed to play
+           "jvm=" + os.path.relpath(game_runtime(jdk, os.path.join(jdir, "runtime")), run),
            "classpath=" + ";".join(classpath),
            "home=java\\home"] + ([
            "properties=java\\android.properties",

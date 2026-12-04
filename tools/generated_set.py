@@ -41,24 +41,27 @@ def main():
     for ptr_off in C["unresolved"][1]:
         table(C["unresolved"][0], ptr_off, "unresolved_call")
     table(*C["interop"], "interop", 56, (0, 8, 16, 24, 32))
-    nmod, mods = img.u32(code_reg + C["modules"][0]), img.ptr(code_reg + C["modules"][1])
-    for m in range(nmod):
-        mp = img.ptr(mods + 8 * m)
-        count, ptrs = img.u32(mp + MOD["count"]), img.ptr(mp + MOD["pointers"])
-        for i in range(count):
-            t = img.ptr(ptrs + 8 * i)
-            if t and t in funcs and t not in gen:
-                extra.setdefault(t, "method")
-        if MOD.get("adjustors"):
-            na, pa = img.u32(mp + MOD["adjustor_count"]), img.ptr(mp + MOD["adjustors"])
-            for i in range(na):
-                t = img.ptr(pa + 16 * i + 8)  # {uint32 token; Il2CppMethodPointer thunk}
+    if C.get("methods"):
+        table(*C["methods"], "method")
+    if C.get("modules"):
+        nmod, mods = img.u32(code_reg + C["modules"][0]), img.ptr(code_reg + C["modules"][1])
+        for m in range(nmod):
+            mp = img.ptr(mods + 8 * m)
+            count, ptrs = img.u32(mp + MOD["count"]), img.ptr(mp + MOD["pointers"])
+            for i in range(count):
+                t = img.ptr(ptrs + 8 * i)
                 if t and t in funcs and t not in gen:
-                    extra.setdefault(t, "adjustor")
-        if MOD.get("initializer"):
-            t = img.ptr(mp + MOD["initializer"])
-            if t and t in funcs and t not in gen:
-                extra.setdefault(t, "module_initializer")
+                    extra.setdefault(t, "method")
+            if MOD.get("adjustors"):
+                na, pa = img.u32(mp + MOD["adjustor_count"]), img.ptr(mp + MOD["adjustors"])
+                for i in range(na):
+                    t = img.ptr(pa + 16 * i + 8)  # {uint32 token; Il2CppMethodPointer thunk}
+                    if t and t in funcs and t not in gen:
+                        extra.setdefault(t, "adjustor")
+            if MOD.get("initializer"):
+                t = img.ptr(mp + MOD["initializer"])
+                if t and t in funcs and t not in gen:
+                    extra.setdefault(t, "module_initializer")
     for m in json.load(open(methods_path)):
         if m["addr"] in funcs and m["addr"] not in gen:
             extra.setdefault(m["addr"], "method")

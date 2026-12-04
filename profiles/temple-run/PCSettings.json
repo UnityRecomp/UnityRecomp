@@ -1,0 +1,47 @@
+{
+  "resolution": {
+    "width": 1920,
+    "height": 1080
+  },
+  "fullscreen": false,
+  "fpsLimit": 60,
+  "lateralSensitivity": 0.85,
+  "volume": 1.0,
+  "xinput": true,
+  "keys": {
+    "jump": [
+      "W",
+      "UP",
+      "SPACE"
+    ],
+    "slide": [
+      "S",
+      "DOWN"
+    ],
+    "turnLeft": [
+      "LEFT"
+    ],
+    "turnRight": [
+      "RIGHT"
+    ],
+    "leanLeft": [
+      "A"
+    ],
+    "leanRight": [
+      "D"
+    ],
+    "pause": [
+      "ESC"
+    ],
+    "fullscreen": [
+      "F11"
+    ]
+  },
+  "game": {
+    "updateClass": "GameController",
+    "pauseMethod": "Pause",
+    "startedField": "IsGameStarted",
+    "overField": "IsGameOver",
+    "pausedField": "IsPaused"
+  }
+}

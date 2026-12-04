@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <stdexcept>
 #include <vector>
 
 #include "recomp_bridge.h"
@@ -20,6 +21,8 @@ namespace recomp
         struct InFlight
         {
             Il2CppException* object = nullptr;
+            void* translated = nullptr;
+            uint64_t destructor = 0;
             std::exception_ptr native;
         };
 
@@ -73,16 +76,6 @@ namespace recomp
         {
             if (!t_inFlight.empty())
                 Pop(t_inFlight.back());
-        }
-
-        void UnwindResume(Ctx& c)
-        {
-            InFlight* e = FromGuest(c.x[0]);
-            if (!e)
-                Fatal("_Unwind_Resume with an unknown exception");
-            std::exception_ptr native = e->native;
-            Pop(e);
-            std::rethrow_exception(native);
         }
 
         void Rethrow(Ctx&)
@@ -144,6 +137,69 @@ namespace recomp
         c.x[1] = 0;
     }
 
+    [[noreturn]] void ResumeTranslatedException(Ctx& c)
+    {
+        InFlight* e = FromGuest(c.x[0]);
+        if (!e)
+            Fatal("_Unwind_Resume with an unknown exception");
+        std::exception_ptr native = e->native;
+        Pop(e);
+        std::rethrow_exception(native);
+    }
+
+    uint64_t TranslatedRtti(uint64_t offset, bool indirect)
+    {
+        const auto address = ActiveElfBase() + offset;
+        return indirect ? Load<uint64_t>(address) : address;
+    }
+
+    void LandingTranslatedCatch(Ctx& c, const TranslatedCppException& e, int selector)
+    {
+        auto* flight = Push();
+        flight->translated = e.object.get();
+        flight->destructor = e.destructor;
+        c.x[0] = reinterpret_cast<uint64_t>(&flight->object);
+        c.x[1] = uint64_t(uint32_t(selector));
+    }
+
+    void AllocateTranslatedCppException(Ctx& c)
+    {
+        auto* data = std::malloc(c.x[0] ? c.x[0] : 1);
+        if (!data)
+            throw std::bad_alloc();
+        c.x[0] = reinterpret_cast<uint64_t>(data);
+    }
+
+    [[noreturn]] void ThrowTranslatedCppException(Ctx& c)
+    {
+        throw TranslatedCppException{std::shared_ptr<void>(reinterpret_cast<void*>(c.x[0]), std::free),
+                                     c.x[1], c.x[2]};
+    }
+
+    void BeginTranslatedCppCatch(Ctx& c)
+    {
+        auto* flight = FromGuest(c.x[0]);
+        if (!flight)
+            throw std::logic_error("Unknown translated C++ exception");
+        c.x[0] = reinterpret_cast<uint64_t>(flight->translated);
+    }
+
+    void EndTranslatedCppCatch(Ctx& c)
+    {
+        if (t_inFlight.empty())
+            throw std::logic_error("No translated C++ exception is being handled");
+        auto* flight = t_inFlight.back();
+        const auto exception = flight->native;
+        const auto destructor = flight->destructor;
+        const auto object = reinterpret_cast<uint64_t>(flight->translated);
+        Pop(flight);
+        if (destructor)
+        {
+            c.x[0] = object;
+            CallIndirect(c, destructor);
+        }
+    }
+
     // The C++ ABI functions the game code calls are PLT entries of the ELF
     // image (UnityRecomp); see runtime_glue.cpp.
     uint64_t ImportAddress(const char* symbol);
@@ -153,7 +209,7 @@ namespace recomp
     {
         kWrapperTypeInfo = WrapperTypeInfoAddress();
         struct { const char* symbol; Function handler; } table[] = {
-            { "_Unwind_Resume", UnwindResume }, { "_ZSt9terminatev", Terminate },
+            { "_Unwind_Resume", ResumeTranslatedException }, { "_ZSt9terminatev", Terminate },
             { "__cxa_allocate_exception", AllocateException }, { "__cxa_begin_catch", BeginCatch },
             { "__cxa_end_catch", EndCatch }, { "__cxa_free_exception", FreeException },
             { "__cxa_rethrow", Rethrow }, { "__cxa_throw", Throw },
