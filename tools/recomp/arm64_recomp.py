@@ -589,6 +589,20 @@ class Emitter:
             return [f"AddWide<{to_t}, {from_t}, {n}, {1 if m.endswith('2') else 0}>({dst}, {V(ops[1])}, {V(ops[2])});"]
         if m == "udot":
             return [f"Udot<{n}>({dst}, {V(ops[1])}, {V(ops[2])}, {ops[2].vector_index});"]
+        long_ops = {"mull": (0, 0), "mlal": (0, 1), "mlsl": (0, -1), "addl": (1, 0), "subl": (2, 0)}
+        base = m[:-1] if m.endswith("2") else m
+        if base[0] in "su" and base[1:] in long_ops and len(ops) == 3:
+            # widening vector forms (tests/translator vector_loops); the scalar
+            # smull/umull of the integer unit never reach here (destination x/w)
+            op, acc = long_ops[base[1:]]
+            signed = base[0] == "s"
+            to_t = f"{'int' if signed else 'uint'}{bits}_t"
+            from_t = f"{'int' if signed else 'uint'}{bits // 2}_t"
+            elem = ops[2].vector_index if ops[2].vector_index != -1 else -1
+            if elem != -1 and op != 0:
+                return None
+            return [f"LongOp<{to_t}, uint{bits}_t, {from_t}, {n}, {1 if m.endswith('2') else 0}, {op}, {acc}>"
+                    f"({dst}, {V(ops[1])}, {V(ops[2])}, {elem});"]
         return None
 
     def simd_mem(self, ins, m, ops):
@@ -893,7 +907,9 @@ class Emitter:
             signed = m[-1] == "s"
             if d.kind == "v":
                 it = ("int" if signed else "uint") + str(d.bits) + "_t"
-                return [f"c.v[{d.num}] = V128{{}}; c.v[{d.num}].u{d.bits}[0] = uint{d.bits}_t(FcvtSat<{it}>({src}));"]
+                # converted before the destination is cleared: fcvtzs d0, d0 reads
+                # the register it writes (tests/translator fp_round)
+                return [f"{{ uint{d.bits}_t t = uint{d.bits}_t(FcvtSat<{it}>({src})); c.v[{d.num}] = V128{{}}; c.v[{d.num}].u{d.bits}[0] = t; }}"]
             it = self.stype(d) if signed else self.utype(d)
             return [self.write(d, f"FcvtSat<{it}>({src})")]
         if m == "fcvt":
@@ -1383,6 +1399,34 @@ def native_call_sites(em, code, gva, func, insns):
     return out
 
 
+class RawWord:
+    """A 4-byte word capstone cannot decode (an extension it does not know, such as
+    SVE2/SME, or data in the code). Translated as Unimplemented at that address;
+    disassembly goes on with the next word, so the rest of the function and its
+    branch targets are still emitted (dur.bat parcial FreeFire)."""
+
+    def __init__(self, address, word):
+        self.address = address
+        self.mnemonic = ".word"
+        self.op_str = "%#010x" % word
+        self.operands = []
+        self.size = 4
+        self.bytes = word.to_bytes(4, "little")
+
+
+def disasm_all(md, blob, address):
+    """Every word of blob: capstone's instructions, RawWord where it stops."""
+    out, off = [], 0
+    while off + 4 <= len(blob):
+        chunk = list(md.disasm(blob[off:], address + off))
+        out += chunk
+        off += 4 * len(chunk)
+        if off + 4 <= len(blob):
+            out.append(RawWord(address + off, int.from_bytes(blob[off:off + 4], "little")))
+            off += 4
+    return out
+
+
 class MovedInsn:
     """An instruction translated at another address (erratum patch folded)."""
 
@@ -1415,7 +1459,7 @@ def erratum_patches(md, code, gva, sections, funcs):
 
 def translate_function(em, code, gva, func):
     start, end = func["start"], func["end"]
-    insns = list(em.md.disasm(code[start - gva:end - gva], start))
+    insns = disasm_all(em.md, code[start - gva:end - gva], start)
     # Cortex-A53 erratum 843419: the linker moved a load/store out of line as
     # `b patch` / patch: `ldr ...; b back`. Translate the moved instruction in
     # place of the branch.
@@ -1455,10 +1499,15 @@ def translate_function(em, code, gva, func):
             targets.add(site["landing_pad"])
     lines = []
     func["has_br"] = False
-    if len(insns) * 4 != end - start:
+    raw = sum(1 for i in insns if isinstance(i, RawWord))
+    if raw:
         em.unsupported["undecodable bytes in function"] += 1
-    ok = True
+    ok = not raw
     for ins in insns:
+        if isinstance(ins, RawWord):
+            em.unsupported["undecodable word"] += 1
+            lines.append((ins.address, ins, [f'Unimplemented(c, {ins.address:#x}, ".word {ins.op_str} (capstone não decodifica)");']))
+            continue
         try:
             body = em.translate(ins, func)
         except (Unsupported, KeyError, ValueError, IndexError) as e:

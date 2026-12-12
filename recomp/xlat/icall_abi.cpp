@@ -5,11 +5,11 @@
 // float/double in v0-v7, homogeneous float structs in consecutive v registers. The
 // Windows player's function takes the Win64 convention (one slot per argument; the first
 // four in RCX/RDX/R8/R9 or XMM0-3 by position). The plain fallback of recomp_runtime.cpp
-// passes x0-x7 only, which is right for integer/pointer signatures and wrong for any
+// passes x0-x7 only, which is right for up to eight integer/pointer slots and wrong for any
 // float: Material.SetFloatImpl(int, float) received whatever XMM2 held, so Free Fire's
 // UI materials got Blend Zero Zero and drew black (gl_trace, 2026-12-08). Here each
 // resolved icall is looked up in the metadata (class, name, parameter types) and, when
-// its signature has a float, double or struct by value, registered with its argument
+// its signature uses stacked integer arguments, a float, double or struct by value, registered with its argument
 // kinds for pinvoke_typed.cpp, which moves each value to its Win64 slot.
 #include <cstdint>
 #include <cstdio>
@@ -188,9 +188,8 @@ namespace recomp
         {
             if (!name || !target)
                 return;
-            // cheap filter: only names that can involve a float or a struct by value
-            // (a struct parameter appears as a type name without '&'; returns are not in
-            // the name, so every icall is looked up once)
+            // Resolve the metadata to count the receiver and distinguish register
+            // classes, by-value structs and return types.
             std::string ns, cls, method;
             std::vector<std::string> params;
             if (!Split(name, ns, cls, method, params))
@@ -199,16 +198,16 @@ namespace recomp
             const MethodInfo* m = k ? FindMethod(k, method, params) : nullptr;
             if (!m)
             {
-                // integer-only names are right with the plain call; say so only when it matters
                 bool floats = std::strstr(name, "System.Single") || std::strstr(name, "System.Double");
-                if (floats)
-                    Log("FATAL: icall abi: no metadata for %s; its float arguments cannot be placed for the native call", name);
+                if (floats || params.size() >= 8)
+                    Log("icall abi: no metadata for %s; its register and stack arguments could not be verified", name);
                 return;
             }
             bool special = false;
             std::string kinds;
             uint32_t iflags = 0;
-            if (!(il2cpp_method_get_flags(m, &iflags) & METHOD_ATTRIBUTE_STATIC))
+            const bool instance = !(il2cpp_method_get_flags(m, &iflags) & METHOD_ATTRIBUTE_STATIC);
+            if (instance)
                 kinds = "P";  // this
             for (uint32_t i = 0; i < params.size(); i++)
             {
@@ -231,7 +230,7 @@ namespace recomp
                 }
                 special |= retSpecial;
             }
-            if (!special)
+            if (!special && params.size() + (instance ? 1 : 0) <= 8)
                 return;
             // the strings live as long as the process (the registry keeps the pointers)
             static std::mutex lock;

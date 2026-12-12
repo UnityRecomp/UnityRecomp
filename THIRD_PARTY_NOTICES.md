@@ -26,3 +26,7 @@ Third-party terms apply to the identified material. The project owner has yet to
 | Wwise and Firebase | The Wwise generator uses an authorized offline integration from Audiokinetic. The data stage can obtain compatible Firebase Windows SDK files as identified in the APK. Use each SDK under its applicable terms. [Audiokinetic](https://www.audiokinetic.com/) · [Firebase for Unity](https://firebase.google.com/docs/unity/setup) |
 
 Game binaries, extracted data, translated game code and generated bridge outputs are excluded because distribution rights for those files were not established. The historical use of proprietary Pitaya, GME, Vuplex, Wwise, Agora, CoreLib and game-specific SDK files does not establish redistribution rights. Obtain suitable components through their rights holders and verify license terms and ABI for local use. Without compatible copies, functionality such as native audio, startup, networking, login or in-app browser integration can be unavailable. Game and SDK names identify the inputs and integrations discussed in the documentation.
+
+## Hybrid runtime dependency
+
+The public tree contains the Unicorn 2.1.4 API headers. The optional hybrid runtime uses the Windows x64 Unicorn DLL obtained separately. [Upstream](https://github.com/unicorn-engine/unicorn/tree/2.1.4) · [GPL v2 text](licenses/Unicorn-GPL-2.0.txt).

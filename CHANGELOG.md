@@ -1,9 +1,14 @@
 # Changelog
 
-## v0.1.0 — Experimental Release
+## v0.3.0
 
-- First public source snapshot of UnityRecomp for Android ARM64 to Windows x64.
-- Includes ELF and IL2CPP analysis, ARM64-to-C++ translation, native x64 build tools, runtime and ABI bridges, Android/JNI compatibility, and standalone asset and plugin helpers.
-- Includes the original UNO variant's native plugin pipeline and Windows/JNI integration for MMKV, plus a Temple Run desktop configuration profile.
-- Public packaging uses configurable dependency paths and keeps local inputs and generated files outside the Git index.
-- This snapshot underwent static inspection. Compatibility entries are historical and the public pipeline awaits end-to-end validation.
+- Added standalone translator, hybrid native runtime, JNI and diagnostics regressions. The hybrid runtime can use Unicorn for functions outside static coverage, with checks for the module layout and relocations.
+- Improved ARM64 instruction and SIMD handling, IL2CPP registration and build glue, and Windows x64 internal-call ABI forwarding.
+- Expanded native Android API forwarding and libc compatibility, including EGL/GLES, input, file and socket handling. Added local Parcel, Android activity and display probes, WebView2 lifecycle improvements and HTTP/route diagnostics.
+- Updated the GLES shader probe with additional draw and readback handling and revised ETC/EAC decode paths. Added tooling to compare SerializedFile layouts and an experimental 22-to-17 conversion path with a round-trip self-test.
+- Added metadata-independent diagnostics for inputs outside the normal IL2CPP path. Added a separate Google Play Games on PC initialization probe for use with the official SDK.
+- See [Compatibility](COMPATIBILITY.md) for the version evidence and scope of the test results.
+
+## v0.2.0
+
+First published tag and repository snapshot. The changelog inside that tag used the earlier heading v0.1.0. The snapshot provided ELF and IL2CPP analysis, static ARM64 lifting, Windows build and JNI bridges, the UNO variant and a Temple Run configuration profile. [Original release](https://github.com/UnityRecomp/UnityRecomp/releases/tag/v0.2.0)

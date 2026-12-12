@@ -231,6 +231,16 @@ namespace
                     import.symbol.c_str(), static_cast<unsigned long long>(import.slot));
 
         uint64_t base = g_gameImage->Base();
+        if (g_game.codeRegistration == 0 || g_game.metadataRegistration == 0)
+        {
+            // runtime-only builds (dur.bat parcial / experimental): the registration structures are
+            // located by the metadata-driven analysis; without readable metadata there is nothing
+            // valid to register, and reading the ELF header as one would only crash further on
+            Log("%s: Il2CppCodeRegistration / Il2CppMetadataRegistration unknown (game config is zero: the "
+                "game's global-metadata.dat could not be analyzed). IL2CPP initialization stops here: "
+                "il2cpp_init -> Runtime::Init -> game code registration.", g_game.name);
+            abort();
+        }
         auto* code = reinterpret_cast<Il2CppCodeRegistration*>(base + g_game.codeRegistration);
         auto* meta = reinterpret_cast<const Il2CppMetadataRegistration*>(base + g_game.metadataRegistration);
         auto* options = reinterpret_cast<const Il2CppCodeGenOptions*>(base + g_game.codeGenOptions);

@@ -65,18 +65,24 @@ final class HostActivityLauncher {
             // implementation dispatches the fragments' create)
             fragments(a, "attachHost");
             call(a, "onCreate", new Class<?>[] { android.os.Bundle.class }, (Object) null);
-            fragments(a, "dispatchActivityCreated", "noteStateNotSaved", "execPendingActions", "dispatchStart",
-                      "dispatchResume", "execPendingActions");
-            if (!record.finished)
+            fragments(a, "dispatchActivityCreated", "noteStateNotSaved", "execPendingActions");
+            if (!record.finished) {
+                record.started = true;
                 call(a, "onStart", new Class<?>[0]);
+                fragments(a, "dispatchStart");
+            }
             if (!record.finished)
                 call(a, "onPostCreate", new Class<?>[] { android.os.Bundle.class }, (Object) null);
-            if (!record.finished)
+            if (!record.finished) {
+                record.resumed = true;
                 call(a, "onResume", new Class<?>[0]);
+            }
             if (!record.finished)
                 call(a, "onPostResume", new Class<?>[0]);
             android.util.Log.i("dur-host", className + (record.finished ? " finished during its start" : " resumed"));
         } catch (ReflectiveOperationException e) {
+            remove(record);
+            HostActivityTask.forget(record);
             Throwable cause = e instanceof InvocationTargetException ? e.getCause() : e;
             report(className + " could not be started", cause);
             if (cause instanceof RuntimeException)
@@ -94,16 +100,17 @@ final class HostActivityLauncher {
             String name = a == null ? "?" : a.getClass().getName();
             try {
                 if (a != null) {
-                    call(a, "onPause", new Class<?>[0]);
-                    call(a, "onStop", new Class<?>[0]);
+                    if (record.resumed)
+                        call(a, "onPause", new Class<?>[0]);
+                    if (record.started)
+                        call(a, "onStop", new Class<?>[0]);
                     call(a, "onDestroy", new Class<?>[0]);
                 }
             } catch (ReflectiveOperationException e) {
                 report(name + " lifecycle while finishing", e instanceof InvocationTargetException ? e.getCause() : e);
             } finally {
-                synchronized (stack) {
-                    stack.remove(record);
-                }
+                remove(record);
+                HostActivityTask.forget(record);
             }
             android.util.Log.i("dur-host", name + " finished, result " + resultCode
                     + (record.caller != null && record.requestCode >= 0 ? " -> " + record.caller.getClass().getName()
@@ -111,6 +118,12 @@ final class HostActivityLauncher {
             if (record.caller != null && record.requestCode >= 0)
                 deliver(record.caller, record.requestCode, resultCode, data);
         });
+    }
+
+    private static void remove(HostActivityTask.Record record) {
+        synchronized (stack) {
+            stack.remove(record);
+        }
     }
 
     /** Activity.dispatchActivityResult(who=null, requestCode, resultCode, data, reason): onActivityResult and fragments. */

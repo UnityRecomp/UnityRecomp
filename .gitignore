@@ -89,3 +89,6 @@ credentials.json
 secrets.json
 Thumbs.db
 .DS_Store
+/deps/
+/reports/
+/SDKs/

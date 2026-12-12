@@ -24,6 +24,7 @@
 #include "os/Locale.h"
 #include "vm/PlatformInvoke.h"
 #include "vm/Runtime.h"
+#include "vm/String.h"
 #include "icalls/mscorlib/System.Runtime.InteropServices/Marshal.h"
 #include "icalls/mscorlib/System.IO/MonoIO.h"
 #include "utils/Exception.h"
@@ -54,6 +55,7 @@ namespace dur::ggp
 #include "recomp_log.h"
 #include "native_adapter.h"
 #include "host_path.h"
+#include "unity_web_trace.h"
 #include "pc_input.h"
 
 namespace recomp
@@ -544,61 +546,74 @@ namespace recomp::custom
         }
     }
 
-    // DUR_TRACE_WEB=1: logs the URL of each UnityWebRequest and the start of each
-    // downloaded buffer the game reads. Diagnostics only; calls the real icalls unchanged.
+    // DUR_TRACE_WEB=1: allowlisted diagnostics from the original Unity 2018.4 getters.
     namespace web_trace
     {
-        int32_t (*g_setUrl)(void*, Il2CppString*);
-        Il2CppArray* (*g_getBytes)(void*);
-
-        std::string Narrow(const Il2CppChar* s, int32_t n)
+        void Result(uint64_t id, const char* key, int64_t value)
         {
-            std::string out;
-            for (int32_t i = 0; i < n; ++i)
-                out += s[i] < 0x80 ? static_cast<char>(s[i]) : '?';
-            return out;
+            SYSTEMTIME utc{};
+            GetSystemTime(&utc);
+            Log("UnityWebRequest %04u-%02u-%02uT%02u:%02u:%02u.%03uZ id=%llu %s=%lld",
+                unsigned(utc.wYear), unsigned(utc.wMonth), unsigned(utc.wDay), unsigned(utc.wHour),
+                unsigned(utc.wMinute), unsigned(utc.wSecond), unsigned(utc.wMilliseconds),
+                static_cast<unsigned long long>(id), key, static_cast<long long>(value));
         }
 
-        int32_t SetUrl(void* self, Il2CppString* url)
+        web::Snapshot Inspect(void* request)
         {
-            if (url)
-                Log("web: url %s", Narrow(url->chars, url->length).c_str());
-            return g_setUrl(self, url);
-        }
-
-        Il2CppArray* GetBytes(void* handler)
-        {
-            Il2CppArray* a = g_getBytes(handler);
-            if (a)
+            using il2cpp::vm::InternalCalls;
+            using Flag = bool (*)(void*);
+            static const auto done = reinterpret_cast<Flag>(InternalCalls::Resolve(
+                "UnityEngine.Networking.UnityWebRequest::get_isDone()"));
+            static const auto status = reinterpret_cast<int64_t (*)(void*)>(InternalCalls::Resolve(
+                "UnityEngine.Networking.UnityWebRequest::get_responseCode()"));
+            static const auto error = reinterpret_cast<int32_t (*)(void*)>(InternalCalls::Resolve(
+                "UnityEngine.Networking.UnityWebRequest::GetError()"));
+            static const auto httpError = reinterpret_cast<Flag>(InternalCalls::Resolve(
+                "UnityEngine.Networking.UnityWebRequest::get_isHttpError()"));
+            static const auto networkError = reinterpret_cast<Flag>(InternalCalls::Resolve(
+                "UnityEngine.Networking.UnityWebRequest::get_isNetworkError()"));
+            static const auto header = reinterpret_cast<Il2CppString* (*)(void*, Il2CppString*)>(
+                InternalCalls::Resolve("UnityEngine.Networking.UnityWebRequest::GetResponseHeader(System.String)"));
+            web::Snapshot result;
+            try
             {
-                const auto n = static_cast<size_t>(a->max_length);
-                const auto* b = reinterpret_cast<const unsigned char*>(il2cpp_array_addr_with_size(a, 1, 0));
-                std::string text;
-                for (size_t i = 0; i < n && i < 1500; ++i)
-                    text += b[i] >= 0x20 && b[i] < 0x7f ? static_cast<char>(b[i]) : '.';
-                Log("web: response %zu bytes: %s", n, text.c_str());
+                if (done) result.done = done(request);
+                if (status) result.http = status(request);
+                if (result.done != 1)
+                    return result;
+                if (error) result.error = error(request);
+                if (httpError) result.httpError = httpError(request);
+                if (networkError) result.networkError = networkError(request);
+                if (header && result.http >= 100 && result.http <= 599)
+                {
+                    auto* key = il2cpp::vm::String::New("Retry-After");
+                    if (key) result.retryAfter = header(request, key) != nullptr;
+                }
             }
-            else
-                Log("web: response null");
-            return a;
+            catch (...) {} // A diagnostic getter must never replace an original return.
+            return result;
+        }
+
+        void Complete(uint64_t id, int64_t ms, const web::Snapshot& snapshot)
+        {
+            SYSTEMTIME utc{};
+            GetSystemTime(&utc);
+            Log("UnityWebRequest %04u-%02u-%02uT%02u:%02u:%02u.%03uZ id=%llu summary elapsed_ms=%lld done=%d http=%lld error_enum=%d http_error=%d network_error=%d retry_after=%d",
+                unsigned(utc.wYear), unsigned(utc.wMonth), unsigned(utc.wDay), unsigned(utc.wHour),
+                unsigned(utc.wMinute), unsigned(utc.wSecond), unsigned(utc.wMilliseconds),
+                static_cast<unsigned long long>(id), static_cast<long long>(ms), snapshot.done,
+                static_cast<long long>(snapshot.http), snapshot.error, snapshot.httpError,
+                snapshot.networkError, snapshot.retryAfter);
         }
 
         Il2CppMethodPointer Wrap(const char* name, Il2CppMethodPointer p)
         {
-            static const bool on = std::getenv("DUR_TRACE_WEB") != nullptr;
-            if (!on || !p || !name)
-                return p;
-            if (std::strcmp(name, "UnityEngine.Networking.UnityWebRequest::SetUrl(System.String)") == 0)
-            {
-                g_setUrl = reinterpret_cast<decltype(g_setUrl)>(p);
-                return reinterpret_cast<Il2CppMethodPointer>(&SetUrl);
-            }
-            if (std::strcmp(name, "UnityEngine.Networking.DownloadHandler::InternalGetByteArray(UnityEngine.Networking.DownloadHandler)") == 0)
-            {
-                g_getBytes = reinterpret_cast<decltype(g_getBytes)>(p);
-                return reinterpret_cast<Il2CppMethodPointer>(&GetBytes);
-            }
-            return p;
+            static const bool on = [] {
+                const char* option = std::getenv("DUR_TRACE_WEB");
+                return option && std::strcmp(option, "1") == 0;
+            }();
+            return on ? web::Results<Result, Inspect, Complete>::Wrap(name, p) : p;
         }
     }
 

@@ -1,7 +1,10 @@
 package dur.android;
 
+import android.app.ActivityThread;
 import android.os.IBinder;
+import android.os.IServiceManager;
 import android.util.Log;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -15,8 +18,10 @@ import java.util.concurrent.ConcurrentHashMap;
  * Services registered with addService are kept and returned.
  */
 public final class HostServiceManager extends dur.android.gen.DurServiceManagerBase {
+    private static final Set<String> CONTEXT_SERVICES = Set.of("mount", "storagestats", "package");
     private static volatile HostServiceManager instance;
-    private final Map<String, IBinder> services = new ConcurrentHashMap<>();
+    private record Service(IBinder binder, int dumpPriority) {}
+    private final Map<String, Service> services = new ConcurrentHashMap<>();
     private final Set<String> missing = ConcurrentHashMap.newKeySet();
 
     public static IBinder contextObject() {
@@ -43,7 +48,7 @@ public final class HostServiceManager extends dur.android.gen.DurServiceManagerB
             case "storagestats":
                 return new HostStorageStatsManager(context);
             case "notification":
-                return new HostNotificationManager(context);
+                return ActivityThread.currentActivityThread() == null ? null : new HostNotificationManager(context);
             case "package":
                 return new HostIPackageManager(context);
             default:
@@ -56,13 +61,13 @@ public final class HostServiceManager extends dur.android.gen.DurServiceManagerB
     @Override public IBinder checkService(String name) {
         if (name == null)
             return null;
-        IBinder b = services.get(name);
-        if (b != null)
-            return b;
-        b = create(name);
+        Service existing = services.get(name);
+        if (existing != null)
+            return existing.binder();
+        IBinder b = create(name);
         if (b != null) {
-            IBinder prev = services.putIfAbsent(name, b);
-            return prev != null ? prev : b;
+            Service prev = services.putIfAbsent(name, new Service(b, IServiceManager.DUMP_FLAG_PRIORITY_DEFAULT));
+            return prev != null ? prev.binder() : b;
         }
         if (missing.add(name)) {
             StringBuilder where = new StringBuilder();
@@ -81,15 +86,29 @@ public final class HostServiceManager extends dur.android.gen.DurServiceManagerB
     }
 
     @Override public void addService(String name, IBinder service, boolean allowIsolated, int dumpPriority) {
-        services.put(name, service);
+        services.put(name, new Service(java.util.Objects.requireNonNull(service), dumpPriority));
     }
 
     @Override public boolean isDeclared(String name) {
-        return services.containsKey(name) || "mount".equals(name) || "storagestats".equals(name) ||
-                "package".equals(name) || "window".equals(name);
+        return name != null && (services.containsKey(name) || "window".equals(name)
+                || "notification".equals(name) || CONTEXT_SERVICES.contains(name));
     }
 
     @Override public String[] listServices(int dumpPriority) {
-        return services.keySet().toArray(new String[0]);
+        // Lazy host services are available even if nobody has looked them up yet.
+        var names = new HashSet<String>();
+        if ((dumpPriority & IServiceManager.DUMP_FLAG_PRIORITY_DEFAULT) != 0) {
+            names.add("window");
+            if (HostRuntime.context != null) {
+                names.addAll(CONTEXT_SERVICES);
+                if (ActivityThread.currentActivityThread() != null)
+                    names.add("notification");
+            }
+        }
+        services.forEach((name, service) -> {
+            if ((service.dumpPriority() & dumpPriority) != 0) names.add(name);
+            else names.remove(name);
+        });
+        return names.stream().sorted().toArray(String[]::new);
     }
 }

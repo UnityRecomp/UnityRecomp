@@ -7,7 +7,11 @@
 #include "recomp_native_module.h"
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <memory>
 #include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -143,6 +147,29 @@ namespace recomp
         void* Calloc(size_t a, size_t b) { return calloc(a, b); }
         void* Realloc(void* p, size_t n) { return realloc(p, n); }
         void Free(void* p) { free(p); }
+        // the blocks must be released by free(): the CRT heap aligns to 16, so
+        // larger alignments cannot be honoured (ENOMEM, logged once)
+        int32_t PosixMemalign(void** out, size_t align, size_t n)
+        {
+            if (!align || (align & (align - 1)) || align % sizeof(void*))
+                return 22;  // EINVAL
+            if (align > 16)
+            {
+                static std::once_flag once;
+                std::call_once(once, [&] { NativeLog("posix_memalign: alinhamento %zu > 16 não suportado (ENOMEM)", align); });
+                return 12;
+            }
+            void* p = malloc(n ? n : 1);
+            if (!p)
+                return 12;
+            *out = p;
+            return 0;
+        }
+        void* Memalign(size_t align, size_t n)
+        {
+            void* p = nullptr;
+            return PosixMemalign(&p, align < sizeof(void*) ? sizeof(void*) : align, n) ? nullptr : p;
+        }
         void* Memcpy(void* d, const void* s, size_t n) { return memcpy(d, s, n); }
         void* Memmove(void* d, const void* s, size_t n) { return memmove(d, s, n); }
         void* Memset(void* d, int32_t v, size_t n) { return memset(d, v, n); }
@@ -473,10 +500,8 @@ namespace recomp
         {
             Ctx c{};
             uint64_t guest = fn - g_imageBase;
-            Function f = guest < g_imageSize ? FindFunction(guest) : nullptr;
-            if (!f)
+            if (!RunGuestAt(guest, c))
                 NativeFatal("pthread_once routine 0x%llx is not translated", static_cast<unsigned long long>(guest));
-            EnterGuest(f, c);
         }
 
         int32_t PthreadOnce(int32_t* once, uint64_t routine)
@@ -1031,7 +1056,13 @@ namespace recomp
             if (nonblock)
             {
                 u_long on = 1;
-                ioctlsocket(s, FIONBIO, &on);
+                if (ioctlsocket(s, FIONBIO, &on) == SOCKET_ERROR)
+                {
+                    t_errno = SocketErrno(WSAGetLastError());
+                    closesocket(s);
+                    PosixLog("socket (nonblocking)", nullptr, -1);
+                    return -1;
+                }
             }
             GuestFd f;
             f.sock = s;
@@ -1082,6 +1113,11 @@ namespace recomp
                 t_errno = 88;  // ENOTSOCK
                 return -1;
             }
+            if (!addr || len < sizeof(uint16_t) || len > sizeof(sockaddr_storage))
+            {
+                t_errno = addr ? 22 : 14;
+                return -1;
+            }
             std::vector<uint8_t> h = HostSockaddr(addr, len);
             int32_t r = 0;
             if (connect(s, reinterpret_cast<const sockaddr*>(h.data()), int(h.size())) == SOCKET_ERROR)
@@ -1108,6 +1144,7 @@ namespace recomp
             }
             int hostLevel = level, hostName = -1;
             DWORD ms = 0;
+            linger hostLinger{};
             const char* v = static_cast<const char*>(value);
             int vlen = int(len);
             if (level == 1)  // SOL_SOCKET
@@ -1120,18 +1157,61 @@ namespace recomp
                 case 7: hostName = SO_SNDBUF; break;
                 case 8: hostName = SO_RCVBUF; break;
                 case 9: hostName = SO_KEEPALIVE; break;
-                case 13: hostName = SO_LINGER; break;
-                case 20: case 21:  // SO_RCVTIMEO / SO_SNDTIMEO: struct timeval -> milliseconds
+                case 13:  // SO_LINGER: Android uses two ints, Winsock uses two ushorts.
                 {
-                    hostName = name == 20 ? SO_RCVTIMEO : SO_SNDTIMEO;
-                    if (len < 16)
+                    int32_t guestLinger[2];
+                    if (len < sizeof guestLinger)
                     {
                         t_errno = 22;
                         return -1;
                     }
+                    if (!value)
+                    {
+                        t_errno = 14;
+                        return -1;
+                    }
+                    memcpy(guestLinger, value, sizeof guestLinger);
+                    if (guestLinger[0] && (guestLinger[1] < 0 || guestLinger[1] > USHRT_MAX))
+                    {
+                        t_errno = 22;
+                        return -1;
+                    }
+                    hostName = SO_LINGER;
+                    hostLinger.l_onoff = guestLinger[0] != 0;
+                    hostLinger.l_linger = hostLinger.l_onoff ? static_cast<u_short>(guestLinger[1]) : 0;
+                    v = reinterpret_cast<const char*>(&hostLinger);
+                    vlen = sizeof hostLinger;
+                    break;
+                }
+                case 20: case 21:  // SO_RCVTIMEO / SO_SNDTIMEO: struct timeval -> milliseconds
+                {
+                    hostName = name == 20 ? SO_RCVTIMEO : SO_SNDTIMEO;
                     int64_t tv[2];
-                    memcpy(tv, value, 16);
-                    ms = DWORD(tv[0] * 1000 + tv[1] / 1000);
+                    if (len < sizeof tv)
+                    {
+                        t_errno = 22;
+                        return -1;
+                    }
+                    if (!value)
+                    {
+                        t_errno = 14;
+                        return -1;
+                    }
+                    memcpy(tv, value, sizeof tv);
+                    if (tv[0] < 0 || tv[1] < 0 || tv[1] >= 1000000)
+                    {
+                        t_errno = 22;
+                        return -1;
+                    }
+                    // Winsock uses zero to disable the timeout. Round positive
+                    // fractions up and reject values that cannot fit a DWORD.
+                    const DWORD fractionalMs = DWORD((tv[1] + 999) / 1000);
+                    if (tv[0] > (MAXDWORD - fractionalMs) / 1000)
+                    {
+                        t_errno = 22;
+                        return -1;
+                    }
+                    ms = DWORD(tv[0] * 1000 + fractionalMs);
                     v = reinterpret_cast<const char*>(&ms);
                     vlen = sizeof ms;
                     break;
@@ -1166,8 +1246,13 @@ namespace recomp
         };
         static_assert(sizeof(GuestAddrinfo) == 48, "bionic arm64 addrinfo");
 
+        void Freeaddrinfo(GuestAddrinfo* a);
+
         int32_t Getaddrinfo(const char* node, const char* service, const GuestAddrinfo* hints, GuestAddrinfo** res)
         {
+            if (!res)
+                return 4;  // EAI_FAIL
+            *res = nullptr;
             EnsureWinsock();
             addrinfo h{}, *list = nullptr;
             if (hints)
@@ -1199,6 +1284,12 @@ namespace recomp
             {
                 size_t canon = a->ai_canonname ? strlen(a->ai_canonname) + 1 : 0;
                 auto* g = static_cast<GuestAddrinfo*>(calloc(1, sizeof(GuestAddrinfo) + a->ai_addrlen + canon));
+                if (!g)
+                {
+                    Freeaddrinfo(first);
+                    freeaddrinfo(list);
+                    return 6;  // EAI_MEMORY
+                }
                 g->flags = a->ai_flags;
                 g->family = GuestFamily(a->ai_family);
                 g->socktype = a->ai_socktype;
@@ -1237,23 +1328,87 @@ namespace recomp
         // on the host; the start routine runs translated on the thread's own guest stack.
         std::atomic<uint64_t> g_threadIds{ 1 };
 
-        int32_t PthreadCreate(uint64_t* thread, const void*, uint64_t start, uint64_t arg)
+        // pthread_join / pthread_detach: a record per thread created here; the
+        // host thread itself always runs detached
+        struct ThreadRec
+        {
+            std::mutex m;
+            std::condition_variable cv;
+            bool done = false, detached = false;
+            uint64_t result = 0;
+        };
+        std::mutex g_threadsLock;
+        std::unordered_map<uint64_t, std::shared_ptr<ThreadRec>> g_threads;
+        thread_local uint64_t t_threadId = 0;
+
+        // __cxa_thread_atexit_impl: destructors of thread_local objects
+        struct ThreadDtor
+        {
+            uint64_t fn, obj;
+        };
+        struct ThreadDtors
+        {
+            std::vector<ThreadDtor> list;
+            void Run()
+            {
+                while (!list.empty())
+                {
+                    ThreadDtor d = list.back();
+                    list.pop_back();
+                    Ctx c{};
+                    c.x[0] = d.obj;
+                    RunGuestAt(d.fn - g_imageBase, c);
+                }
+            }
+            ~ThreadDtors() { Run(); }
+        };
+        thread_local ThreadDtors t_dtors;
+
+        int32_t CxaThreadAtexit(uint64_t fn, uint64_t obj, uint64_t)
+        {
+            if (!GuestRunnable(fn - g_imageBase))
+                NativeFatal("__cxa_thread_atexit_impl: destrutor 0x%llx não traduzido",
+                            static_cast<unsigned long long>(fn - g_imageBase));
+            t_dtors.list.push_back({ fn, obj });
+            return 0;
+        }
+
+        int32_t PthreadCreate(uint64_t* thread, const void* attr, uint64_t start, uint64_t arg)
         {
             uint64_t guest = start - g_imageBase;
-            Function f = guest < g_imageSize ? FindFunction(guest) : nullptr;
-            if (!f)
+            if (!GuestRunnable(guest))
                 NativeFatal("pthread_create: start routine 0x%llx is not translated", static_cast<unsigned long long>(guest));
             uint64_t id = g_threadIds++;
+            auto rec = std::make_shared<ThreadRec>();
+            // pthread_attr_t (bionic): flags at offset 0, bit 0 = PTHREAD_CREATE_DETACHED
+            rec->detached = attr && (*static_cast<const uint32_t*>(attr) & 1);
+            {
+                std::lock_guard<std::mutex> g(g_threadsLock);
+                g_threads[id] = rec;
+            }
             try
             {
-                std::thread([f, arg] {
+                std::thread([guest, arg, id, rec] {
+                    t_threadId = id;
                     Ctx c{};
                     c.x[0] = arg;
-                    EnterGuest(f, c);
+                    RunGuestAt(guest, c);
+                    t_dtors.Run();
+                    std::lock_guard<std::mutex> g(rec->m);
+                    rec->result = c.x[0];
+                    rec->done = true;
+                    rec->cv.notify_all();
+                    if (rec->detached)
+                    {
+                        std::lock_guard<std::mutex> g2(g_threadsLock);
+                        g_threads.erase(id);
+                    }
                 }).detach();
             }
             catch (...)
             {
+                std::lock_guard<std::mutex> g(g_threadsLock);
+                g_threads.erase(id);
                 return 11;  // EAGAIN
             }
             if (thread)
@@ -1263,7 +1418,182 @@ namespace recomp
             return 0;
         }
 
-        int32_t PthreadDetach(uint64_t) { return 0; }  // every thread of this layer is detached
+        int32_t PthreadJoin(uint64_t id, uint64_t* result)
+        {
+            std::shared_ptr<ThreadRec> rec;
+            {
+                std::lock_guard<std::mutex> g(g_threadsLock);
+                auto it = g_threads.find(id);
+                if (it == g_threads.end())
+                    return 3;  // ESRCH
+                rec = it->second;
+            }
+            if (rec->detached)
+                return 22;  // EINVAL
+            if (id == t_threadId)
+                return 35;  // EDEADLK
+            std::unique_lock<std::mutex> l(rec->m);
+            rec->cv.wait(l, [&] { return rec->done; });
+            if (result)
+                *result = rec->result;
+            std::lock_guard<std::mutex> g(g_threadsLock);
+            g_threads.erase(id);
+            return 0;
+        }
+
+        uint64_t PthreadSelf()
+        {
+            if (!t_threadId)
+                t_threadId = g_threadIds++;  // a host thread that entered the module
+            return t_threadId;
+        }
+        int32_t PthreadEqual(uint64_t a, uint64_t b) { return a == b; }
+        int32_t AttrInit(uint32_t* a) { memset(a, 0, 56); return 0; }
+        int32_t AttrDestroy(uint32_t*) { return 0; }
+        int32_t AttrSetDetach(uint32_t* a, int32_t v) { *a = (*a & ~1u) | (v ? 1u : 0u); return 0; }
+        int32_t AttrSetStack(uint32_t*, uint64_t) { return 0; }  // host threads use the host default stack
+        int32_t Gettid() { return int32_t(GetCurrentThreadId()); }
+        int32_t SchedYield() { SwitchToThread(); return 0; }
+
+        struct GuestTimespec
+        {
+            int64_t sec, nsec;
+        };
+
+        int32_t Nanosleep(const GuestTimespec* req, GuestTimespec* rem)
+        {
+            if (!req || req->nsec < 0 || req->nsec >= 1000000000)
+                return t_errno = 22, -1;
+            std::this_thread::sleep_for(std::chrono::seconds(req->sec) + std::chrono::nanoseconds(req->nsec));
+            if (rem)
+                *rem = {};
+            return 0;
+        }
+
+        // pthread_cond_t (48 bytes): a lazily created condition variable in the first word
+        std::condition_variable_any* CondOf(void* cv)
+        {
+            auto* slot = reinterpret_cast<std::atomic<std::condition_variable_any*>*>(cv);
+            auto* r = slot->load(std::memory_order_acquire);
+            if (r)
+                return r;
+            std::lock_guard<std::mutex> g(g_mutexCreate);
+            r = slot->load(std::memory_order_acquire);
+            if (!r)
+            {
+                r = new std::condition_variable_any;
+                slot->store(r, std::memory_order_release);
+            }
+            return r;
+        }
+        int32_t CondInit(void* cv, const void*) { memset(cv, 0, 48); return 0; }
+        int32_t CondDestroy(void* cv)
+        {
+            delete reinterpret_cast<std::atomic<std::condition_variable_any*>*>(cv)->exchange(nullptr);
+            return 0;
+        }
+        int32_t CondSignal(void* cv) { CondOf(cv)->notify_one(); return 0; }
+        int32_t CondBroadcast(void* cv) { CondOf(cv)->notify_all(); return 0; }
+        int32_t CondWait(void* cv, void* m) { CondOf(cv)->wait(*MutexOf(m)); return 0; }
+        int32_t CondTimedwait(void* cv, void* m, const GuestTimespec* abs)
+        {
+            // CLOCK_REALTIME absolute time
+            auto when = std::chrono::system_clock::time_point(std::chrono::duration_cast<std::chrono::system_clock::duration>(
+                std::chrono::seconds(abs->sec) + std::chrono::nanoseconds(abs->nsec)));
+            return CondOf(cv)->wait_until(*MutexOf(m), when) == std::cv_status::timeout ? 110 : 0;  // ETIMEDOUT
+        }
+
+        // ---- directories (bionic struct dirent: ino, off, reclen, type, name[256]) ----
+        struct GuestDirent
+        {
+            uint64_t ino;
+            int64_t off;
+            uint16_t reclen;
+            uint8_t type;
+            char name[256];
+        };
+        struct GuestDir
+        {
+            HANDLE h = INVALID_HANDLE_VALUE;
+            WIN32_FIND_DATAW fd{};
+            bool first = true;
+            int64_t index = 0;
+            GuestDirent ent{};
+        };
+
+        GuestDir* Opendir(const char* path)
+        {
+            std::wstring p = HostPathOf(path);
+            if (!p.empty() && p.back() != L'\\' && p.back() != L'/')
+                p.push_back(L'\\');
+            auto* d = new GuestDir;
+            d->h = FindFirstFileW((p + L"*").c_str(), &d->fd);
+            if (d->h == INVALID_HANDLE_VALUE)
+            {
+                t_errno = GetLastError() == ERROR_DIRECTORY ? 20 : 2;  // ENOTDIR / ENOENT
+                delete d;
+                return nullptr;
+            }
+            return d;
+        }
+
+        GuestDirent* Readdir(GuestDir* d)
+        {
+            if (!d)
+                return nullptr;
+            if (!d->first && !FindNextFileW(d->h, &d->fd))
+                return nullptr;
+            d->first = false;
+            memset(&d->ent, 0, sizeof d->ent);
+            WideCharToMultiByte(CP_UTF8, 0, d->fd.cFileName, -1, d->ent.name, sizeof d->ent.name, nullptr, nullptr);
+            d->ent.type = (d->fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 4 : 8;  // DT_DIR : DT_REG
+            d->ent.ino = uint64_t(++d->index);
+            d->ent.off = d->index;
+            d->ent.reclen = sizeof(GuestDirent);
+            return &d->ent;
+        }
+
+        int32_t Closedir(GuestDir* d)
+        {
+            if (!d)
+                return -1;
+            FindClose(d->h);
+            delete d;
+            return 0;
+        }
+
+        int32_t Unlink(const char* path)
+        {
+            if (_wunlink(HostPathOf(path).c_str()) != 0)
+            {
+                SetErrnoFromCrt();
+                return -1;
+            }
+            return 0;
+        }
+
+        int32_t Rmdir(const char* path)
+        {
+            if (_wrmdir(HostPathOf(path).c_str()) != 0)
+            {
+                SetErrnoFromCrt();
+                return -1;
+            }
+            return 0;
+        }
+
+        int32_t PthreadDetach(uint64_t id)
+        {
+            std::lock_guard<std::mutex> g(g_threadsLock);
+            auto it = g_threads.find(id);
+            if (it == g_threads.end())
+                return 0;  // finished detached, or a host thread
+            std::lock_guard<std::mutex> g2(it->second->m);
+            it->second->detached = true;
+            if (it->second->done)
+                g_threads.erase(it);
+            return 0;
+        }
 
         // ---- signals: Windows never delivers Linux signals ------------------------------
         // The handlers and masks are kept as the guest sets them; no signal arrives.
@@ -1424,14 +1754,13 @@ namespace recomp
             } info{ g_imageBase, reinterpret_cast<uint64_t>(name.c_str()), g_imageBase + phoff, phnum, {}, 1, 0, 0, 0 };
             static_assert(sizeof info == 64, "bionic dl_phdr_info");
             uint64_t guest = callback - g_imageBase;
-            Function f = guest < g_imageSize ? FindFunction(guest) : nullptr;
-            if (!f)
+            if (!GuestRunnable(guest))
                 NativeFatal("dl_iterate_phdr: callback 0x%llx is not translated", static_cast<unsigned long long>(guest));
             Ctx c{};
             c.x[0] = reinterpret_cast<uint64_t>(&info);
             c.x[1] = sizeof info;
             c.x[2] = data;
-            EnterGuest(f, c);
+            RunGuestAt(guest, c);
             return int32_t(c.x[0]);
         }
 
@@ -1503,12 +1832,9 @@ namespace recomp
             for (const AtExit& a : run)
             {
                 uint64_t guest = a.fn - g_imageBase;
-                Function f = guest < g_imageSize ? FindFunction(guest) : nullptr;
-                if (!f)
-                    continue;
                 Ctx c{};
                 c.x[0] = a.arg;
-                EnterGuest(f, c);
+                RunGuestAt(guest, c);
             }
         }
 
@@ -1591,10 +1917,10 @@ namespace recomp
             return r;
         }
 
-        int32_t InetPton(int32_t af, const char* src, void* dst)
+        int32_t ParseSocketAddress(int32_t af, const char* src, void* dst)
         {
             EnsureWinsock();
-            int r = inet_pton(HostFamily(af), src, dst);
+            int r = ::InetPtonA(HostFamily(af), src, dst);
             if (r < 0)
                 t_errno = 97;  // EAFNOSUPPORT
             return r;
@@ -1676,6 +2002,62 @@ namespace recomp
             }
         }
 
+        // ---- qsort / bsearch ------------------------------------------------------------
+        // The comparator is guest code: it runs translated, below the caller's guest frame
+        // (SetGuestStackPointer), once per comparison. A host function pointer (e.g. a bound
+        // libc function the guest passed) is called directly.
+        struct GuestCmp
+        {
+            Function f;
+            uint64_t host;
+        };
+
+        GuestCmp ResolveComparator(uint64_t fn, const char* who)
+        {
+            uint64_t guest = fn - g_imageBase;
+            if (fn && guest < g_imageSize)
+            {
+                Function f = FindFunction(guest);
+                if (!f && HybridCanRun(fn))
+                    return { nullptr, HybridThunk(fn) };
+                if (!f)
+                    NativeFatal("%s: comparator 0x%llx is not translated", who, static_cast<unsigned long long>(guest));
+                return { f, 0 };
+            }
+            if (!fn)
+                NativeFatal("%s: null comparator", who);
+            return { nullptr, fn };
+        }
+
+        int __cdecl GuestCompare(void* ctx, const void* a, const void* b)
+        {
+            auto* g = static_cast<GuestCmp*>(ctx);
+            if (!g->f)
+                return reinterpret_cast<int (*)(const void*, const void*)>(g->host)(a, b);
+            Ctx c{};
+            c.x[0] = reinterpret_cast<uint64_t>(a);
+            c.x[1] = reinterpret_cast<uint64_t>(b);
+            EnterGuest(g->f, c);
+            return static_cast<int32_t>(c.x[0]);
+        }
+
+        void QsortRaw(Ctx& c)
+        {
+            SetGuestStackPointer(c.sp);
+            GuestCmp g = ResolveComparator(c.x[3], "qsort");
+            if (c.x[1] > 1 && c.x[2])
+                qsort_s(reinterpret_cast<void*>(c.x[0]), c.x[1], c.x[2], GuestCompare, &g);
+        }
+
+        void BsearchRaw(Ctx& c)
+        {
+            SetGuestStackPointer(c.sp);
+            GuestCmp g = ResolveComparator(c.x[4], "bsearch");
+            c.x[0] = reinterpret_cast<uint64_t>(bsearch_s(reinterpret_cast<const void*>(c.x[0]),
+                                                          reinterpret_cast<const void*>(c.x[1]), c.x[2], c.x[3],
+                                                          GuestCompare, &g));
+        }
+
         struct Entry
         {
             const char* name;
@@ -1683,10 +2065,12 @@ namespace recomp
         };
 
         const Entry kTable[] = {
+            { "qsort", &QsortRaw }, { "bsearch", &BsearchRaw },
             { "__errno", N<&Errno> }, { "strerror", N<&Strerror> }, { "strerror_r", N<&StrerrorR> },
             { "abort", N<&Abort> }, { "exit", N<&Exit> }, { "__stack_chk_fail", N<&StackChkFail> },
             { "__assert2", N<&Assert2> }, { "__cxa_atexit", N<&CxaAtexit> }, { "getenv", N<&Getenv> },
             { "malloc", N<&Malloc> }, { "calloc", N<&Calloc> }, { "realloc", N<&Realloc> }, { "free", N<&Free> },
+            { "posix_memalign", N<&PosixMemalign> }, { "memalign", N<&Memalign> }, { "aligned_alloc", N<&Memalign> },
             { "memcpy", N<&Memcpy> }, { "memmove", N<&Memmove> }, { "memset", N<&Memset> }, { "memcmp", N<&Memcmp> },
             { "memchr", N<&Memchr> }, { "strlen", N<&Strlen> }, { "strcmp", N<&Strcmp> }, { "strncmp", N<&Strncmp> },
             { "strncasecmp", N<&Strncasecmp> }, { "strcpy", N<&Strcpy> }, { "strncpy", N<&Strncpy> },
@@ -1718,6 +2102,16 @@ namespace recomp
             { "close", N<&Close> }, { "lseek", N<&Lseek> }, { "socket", N<&Socket> }, { "connect", N<&Connect> },
             { "getaddrinfo", N<&Getaddrinfo> }, { "freeaddrinfo", N<&Freeaddrinfo> },
             { "pthread_create", N<&PthreadCreate> }, { "pthread_detach", N<&PthreadDetach> },
+            { "pthread_join", N<&PthreadJoin> }, { "pthread_self", N<&PthreadSelf> }, { "pthread_equal", N<&PthreadEqual> },
+            { "pthread_attr_init", N<&AttrInit> }, { "pthread_attr_destroy", N<&AttrDestroy> },
+            { "pthread_attr_setdetachstate", N<&AttrSetDetach> }, { "pthread_attr_setstacksize", N<&AttrSetStack> },
+            { "pthread_cond_init", N<&CondInit> }, { "pthread_cond_destroy", N<&CondDestroy> },
+            { "pthread_cond_signal", N<&CondSignal> }, { "pthread_cond_broadcast", N<&CondBroadcast> },
+            { "pthread_cond_wait", N<&CondWait> }, { "pthread_cond_timedwait", N<&CondTimedwait> },
+            { "__cxa_thread_atexit_impl", N<&CxaThreadAtexit> }, { "gettid", N<&Gettid> },
+            { "sched_yield", N<&SchedYield> }, { "nanosleep", N<&Nanosleep> },
+            { "opendir", N<&Opendir> }, { "readdir", N<&Readdir> }, { "closedir", N<&Closedir> },
+            { "unlink", N<&Unlink> }, { "rmdir", N<&Rmdir> },
             { "signal", N<&Signal> }, { "sigemptyset", N<&Sigemptyset> }, { "sigaddset", N<&Sigaddset> },
             { "sigprocmask", N<&Sigprocmask> }, { "mmap", N<&Mmap> },
             { "__system_property_get", N<&SystemPropertyGet> }, { "getauxval", N<&Getauxval> },
@@ -1725,7 +2119,7 @@ namespace recomp
             { "clock", N<&Clock> }, { "rand", N<&Rand> }, { "atoi", N<&Atoi> }, { "usleep", N<&Usleep> },
             { "sleep", N<&SleepSeconds> }, { "setpriority", N<&Setpriority> },
             { "__cxa_finalize", N<&CxaFinalize> }, { "sscanf", HSscanf }, { "syscall", HSyscall },
-            { "recv", N<&Recv> }, { "send", N<&Send> }, { "inet_pton", N<&InetPton> }, { "access", N<&Access> },
+            { "recv", N<&Recv> }, { "send", N<&Send> }, { "inet_pton", N<&ParseSocketAddress> }, { "access", N<&Access> },
             { "clock_gettime", N<&ClockGettime> },
         };
     }

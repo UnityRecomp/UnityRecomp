@@ -232,6 +232,19 @@ namespace recomp
             f(c);
             return;
         }
+        if (HybridCanRun(g_imageBase + guestAddress))
+        {
+            HybridCall(c, g_imageBase + guestAddress);
+            return;
+        }
+        // PLT entry of a symbol the library defines itself, left untranslated:
+        // the dynamic tier runs the definition the GOT points at
+        if (g_image)
+            if (uint64_t t = g_image->PltTarget(guestAddress); t && HybridCanRun(t))
+            {
+                HybridCall(c, t);
+                return;
+            }
         const char* name = "?";
         if (g_image)
         {
@@ -352,6 +365,8 @@ namespace recomp
         GuestStackScope scope;
         c.sp = scope.Top();
         c.x[30] = 0;
+        if (HybridEnter(f, c))
+            return;
         // translated frames below may leave the guest stack pointer lower
         // (native calls they made): the scope restores it
         f(c);
@@ -368,6 +383,8 @@ namespace recomp
         auto d = DefinitionToHost().find(guest);
         if (d != DefinitionToHost().end())
             return d->second;
+        if (!FindFunction(guest) && HybridCanRun(value))
+            return HybridThunk(value);
         NativeFatal("the library passes function 0x%" PRIx64 " (%s) to native code, but it has no entry thunk", guest,
                     NameAt(guest));
     }
@@ -533,10 +550,8 @@ namespace recomp
                 Ctx c{};
                 c.x[0] = r->object;
                 uint64_t guest = r->dtor - g_imageBase;
-                Function f = guest < g_imageSize ? FindFunction(guest) : nullptr;
-                if (!f)
+                if (!RunGuestAt(guest, c))
                     NativeFatal("destructor 0x%" PRIx64 " of exception %s is not translated", guest, TypeName(r->type));
-                EnterGuest(f, c);
             }
             free(reinterpret_cast<void*>(r->object));
             delete r;
@@ -756,7 +771,7 @@ namespace recomp
                 }
             }
 
-            size_t native = 0, local = 0, libc = 0, unbound = 0;
+            size_t native = 0, local = 0, libc = 0, android = 0, unbound = 0;
             for (const auto& [addr, name] : image->PltNames())
             {
                 auto b = bindings.find(name);
@@ -781,6 +796,12 @@ namespace recomp
                     libc++;
                     continue;
                 }
+                if (Function f = AndroidApiImport(name.c_str()))
+                {
+                    RegisterImport(addr, f);
+                    android++;
+                    continue;
+                }
                 unbound++;  // CallImport reports the name if it is ever called
             }
             for (size_t i = 0; i < m.thunkCount; i++)
@@ -790,22 +811,51 @@ namespace recomp
                 GuestToThunk()[t.address] = reinterpret_cast<uint64_t>(t.thunk);
             }
             NativeLog("%ls: image %.1f MB at %p (%zu relative relocations); PLT: %zu host library, %zu translated, "
-                      "%zu libc/ABI, %zu unbound (fatal if called); %zu entry thunks; %zu functions translated",
+                      "%zu libc/ABI, %zu Android API, %zu unbound (fatal if called); %zu entry thunks; %zu functions translated",
                       m.library, image->Size() / 1048576.0, reinterpret_cast<void*>(image->Base()), image->RelativeCount(),
-                      native, local, libc, unbound, m.thunkCount, size_t(kFunctionCount));
+                      native, local, libc, android, unbound, m.thunkCount, size_t(kFunctionCount));
             if (!dataMissing.empty())
                 NativeLog("data imports without a host definition (zero-filled):%s", dataMissing.c_str());
 
             for (size_t i = 0; i < m.initCount; i++)
             {
-                Function f = FindFunction(m.initArray[i]);
-                if (!f)
-                    NativeFatal("static constructor 0x%" PRIx64 " is not translated", m.initArray[i]);
                 Ctx c{};
-                EnterGuest(f, c);
+                if (!RunGuestAt(m.initArray[i], c))
+                    NativeFatal("static constructor 0x%" PRIx64 " is not translated", m.initArray[i]);
             }
             NativeLog("%zu static constructors run", m.initCount);
         }
+    }
+
+    // ---- hybrid tier support -------------------------------------------------
+
+    const ElfImage* NativeImageObject() { return g_image; }
+
+    void ForEachImportAddress(void (*cb)(uint64_t offset, void* user), void* user)
+    {
+        for (const auto& [addr, f] : ImportHandlers())
+            cb(addr, user);
+    }
+
+    bool GuestRunnable(uint64_t guest)
+    {
+        return (guest < g_imageSize && FindFunction(guest)) || HybridCanRun(g_imageBase + guest);
+    }
+
+    bool RunGuestAt(uint64_t guest, Ctx& c)
+    {
+        if (Function f = guest < g_imageSize ? FindFunction(guest) : nullptr)
+        {
+            EnterGuest(f, c);
+            return true;
+        }
+        if (!HybridCanRun(g_imageBase + guest))
+            return false;
+        GuestStackScope scope;
+        c.sp = scope.Top();
+        c.x[30] = 0;
+        HybridCall(c, g_imageBase + guest);
+        return true;
     }
 
     void NativeModuleEnsure(const NativeModule& module)
@@ -813,4 +863,11 @@ namespace recomp
         static std::once_flag once;
         std::call_once(once, [&] { Load(module); });
     }
+}
+
+// Native-callable pointer for a guest function pointer (see HostCallable): lets the
+// host side of a test or a platform shim (JNI RegisterNatives) call guest code.
+extern "C" __declspec(dllexport) uint64_t UnityRecomp_HostCallable(uint64_t value)
+{
+    return recomp::HostCallable(value);
 }

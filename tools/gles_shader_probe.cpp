@@ -59,6 +59,7 @@ typedef ptrdiff_t GLsizeiptr;
 #define GL_RGBA8 0x8058
 #define GL_FRAMEBUFFER_COMPLETE 0x8CD5
 #define GL_TEXTURE0 0x84C0
+#define GL_TEXTURE_3D 0x806F
 #define GL_TEXTURE_CUBE_MAP 0x8513
 #define GL_TEXTURE_CUBE_MAP_POSITIVE_X 0x8515
 #define GL_SHADING_LANGUAGE_VERSION 0x8B8C
@@ -66,6 +67,7 @@ typedef ptrdiff_t GLsizeiptr;
 #define WGL_CONTEXT_MINOR_VERSION_ARB 0x2092
 #define WGL_CONTEXT_PROFILE_MASK_ARB 0x9126
 #define WGL_CONTEXT_ES2_PROFILE_BIT_EXT 0x0004
+#define WGL_CONTEXT_CORE_PROFILE_BIT_ARB 0x0001
 
 #define GLFUNCS(X) \
     X(GLuint, glCreateShader, (GLenum)) X(void, glShaderSource, (GLuint, GLsizei, const GLchar* const*, const GLint*)) \
@@ -99,6 +101,10 @@ typedef ptrdiff_t GLsizeiptr;
 GLFUNCS(DECL)
 #undef DECL
 typedef HGLRC(WINAPI* PFN_wglCreateContextAttribsARB)(HDC, HGLRC, const int*);
+using TexImage3D = void (APIENTRY*)(GLenum, GLint, GLint, GLsizei, GLsizei, GLsizei,
+    GLint, GLenum, GLenum, const void*);
+using GenVertexArrays = void (APIENTRY*)(GLsizei, GLuint*);
+using BindVertexArray = void (APIENTRY*)(GLuint);
 
 static std::string Json(const std::string& s)
 {
@@ -159,14 +165,17 @@ int main(int argc, char** argv)
 {
     if (argc < 3)
     {
-        fprintf(stderr, "usage: gles_shader_probe PROGRAMS_DIR OUT.jsonl [--es 2|3] [--limit N]\n");
+        fprintf(stderr, "usage: gles_shader_probe PROGRAMS_DIR OUT.jsonl [--es 2|3 | --core 1] [--limit N] [--lut 1|2]\n");
         return 2;
     }
-    int esMajor = 2, limit = 0;
+    int esMajor = 2, limit = 0, lut = 1;
+    bool core = false;
     for (int i = 3; i + 1 < argc; i += 2)
     {
         if (!strcmp(argv[i], "--es")) esMajor = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--core")) core = atoi(argv[i + 1]) == 1;
         else if (!strcmp(argv[i], "--limit")) limit = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--lut")) lut = atoi(argv[i + 1]);
     }
     WNDCLASSA wc{};
     wc.lpfnWndProc = DefWindowProcA;
@@ -186,12 +195,12 @@ int main(int argc, char** argv)
         fprintf(stderr, "FAIL: wglCreateContextAttribsARB not available\n");
         return 1;
     }
-    int attrs[] = {WGL_CONTEXT_MAJOR_VERSION_ARB, esMajor, WGL_CONTEXT_MINOR_VERSION_ARB, 0,
-                   WGL_CONTEXT_PROFILE_MASK_ARB, WGL_CONTEXT_ES2_PROFILE_BIT_EXT, 0};
+    int attrs[] = {WGL_CONTEXT_MAJOR_VERSION_ARB, core ? 3 : esMajor, WGL_CONTEXT_MINOR_VERSION_ARB, core ? 3 : 0,
+                   WGL_CONTEXT_PROFILE_MASK_ARB, core ? WGL_CONTEXT_CORE_PROFILE_BIT_ARB : WGL_CONTEXT_ES2_PROFILE_BIT_EXT, 0};
     HGLRC es = create(dc, nullptr, attrs);
     if (!es)
     {
-        fprintf(stderr, "FAIL: no OpenGL ES %d.0 context (WGL_EXT_create_context_es2_profile), error %lu\n", esMajor, GetLastError());
+        fprintf(stderr, "FAIL: could not create the requested OpenGL profile, error %lu\n", GetLastError());
         return 1;
     }
     wglMakeCurrent(dc, es);
@@ -202,6 +211,15 @@ int main(int argc, char** argv)
 #undef LOAD
     if (missing)
         return 1;
+    if (core)
+    {
+        const auto gen = reinterpret_cast<GenVertexArrays>(wglGetProcAddress("glGenVertexArrays"));
+        const auto bind = reinterpret_cast<BindVertexArray>(wglGetProcAddress("glBindVertexArray"));
+        if (!gen || !bind) return 1;
+        GLuint vao = 0;
+        gen(1, &vao);
+        bind(vao);
+    }
     const char* renderer = (const char*)glGetString(GL_RENDERER);
     const char* version = (const char*)glGetString(GL_VERSION);
     const char* glsl = (const char*)glGetString(GL_SHADING_LANGUAGE_VERSION);
@@ -243,6 +261,25 @@ int main(int argc, char** argv)
         glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, 0, GL_RGBA, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
     glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    GLuint tex3d = 0;
+    if (auto upload = reinterpret_cast<TexImage3D>(wglGetProcAddress("glTexImage3D")))
+    {
+        const unsigned char first[] = {32, 96, 224, 255};
+        const unsigned char second[] = {224, 64, 16, 255};
+        unsigned char voxels[2 * 2 * 2 * 4];
+        for (size_t i = 0; i < sizeof voxels; i += 4)
+            memcpy(voxels + i, lut == 2 ? second : first, 4);
+        glGenTextures(1, &tex3d);
+        glBindTexture(GL_TEXTURE_3D, tex3d);
+        upload(GL_TEXTURE_3D, 0, GL_RGBA, 2, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, voxels);
+        glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        if (glGetError() != GL_NO_ERROR)
+        {
+            glDeleteTextures(1, &tex3d);
+            tex3d = 0;
+        }
+    }
     // one triangle that covers the whole viewport, z = 0, w = 1
     const float tri[] = {-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1};
     GLuint vbo;
@@ -279,6 +316,7 @@ int main(int argc, char** argv)
         GLint linked = 0;
         long changed = -1;
         GLenum err = 0;
+        unsigned char center[4]{};
         std::string unknownUniforms;
         GLuint prog = 0;
         if (vok && fok)
@@ -364,6 +402,11 @@ int main(int argc, char** argv)
                     p_glActiveTexture(GL_TEXTURE0 + unit); glBindTexture(GL_TEXTURE_CUBE_MAP, texCube);
                     p_glUniform1i(loc, unit++);
                 }
+                else if (type == GL_SAMPLER_3D && tex3d)
+                {
+                    p_glActiveTexture(GL_TEXTURE0 + unit); glBindTexture(GL_TEXTURE_3D, tex3d);
+                    p_glUniform1i(loc, unit++);
+                }
                 else
                 {
                     if (!unknownUniforms.empty()) unknownUniforms += ",";
@@ -379,6 +422,7 @@ int main(int argc, char** argv)
             glDrawArrays(GL_TRIANGLES, 0, 3);
             static unsigned char px[64 * 64 * 4];
             glReadPixels(0, 0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            memcpy(center, px + (32 * 64 + 32) * 4, 4);
             err = glGetError();
             changed = 0;
             for (int k = 0; k < 64 * 64; ++k)
@@ -393,9 +437,10 @@ int main(int argc, char** argv)
         p_glDeleteShader(vs);
         p_glDeleteShader(fs);
         fprintf(out, "{\"program\": %s, \"version\": %s, \"vs\": %s, \"fs\": %s, \"link\": %s, \"pixels\": %ld, "
-                     "\"gl_error\": %u, \"vs_log\": %s, \"fs_log\": %s, \"link_log\": %s, \"unhandled_uniforms\": %s}\n",
+                     "\"gl_error\": %u, \"center_rgba\": [%u,%u,%u,%u], \"vs_log\": %s, \"fs_log\": %s, \"link_log\": %s, \"unhandled_uniforms\": %s}\n",
                 Json(f.stem().string()).c_str(), Json(ver).c_str(), vok ? "true" : "false", fok ? "true" : "false",
-                linked ? "true" : "false", changed, err, Json(vlog).c_str(), Json(flog).c_str(), Json(llog).c_str(),
+                linked ? "true" : "false", changed, err, unsigned(center[0]), unsigned(center[1]),
+                unsigned(center[2]), unsigned(center[3]), Json(vlog).c_str(), Json(flog).c_str(), Json(llog).c_str(),
                 Json(unknownUniforms).c_str());
     }
     fclose(out);

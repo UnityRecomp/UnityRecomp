@@ -65,10 +65,16 @@ namespace dur::jni
 
         void* ToManaged(JNIEnv* e, jstring s, bool deleteLocal)
         {
-            if (!s)
+            if (e->ExceptionCheck() || !s)
                 return nullptr;
             jsize n = e->GetStringLength(s);
             const jchar* c = e->GetStringChars(s, nullptr);
+            if (!c)
+            {
+                if (deleteLocal)
+                    e->DeleteLocalRef(s);
+                return nullptr;
+            }
             void* r = managed::NewString(reinterpret_cast<const uint16_t*>(c), n);
             e->ReleaseStringChars(s, c);
             if (deleteLocal)
@@ -270,7 +276,14 @@ namespace dur::jni
 
         bool CallOk(JNIEnv* e, intptr_t target, intptr_t id, const char* what)
         {
-            return e && Need(e, reinterpret_cast<void*>(target), what) && Need(e, reinterpret_cast<void*>(id), "null method/field id");
+            return e && !e->ExceptionCheck() && Need(e, reinterpret_cast<void*>(target), what)
+                && Need(e, reinterpret_cast<void*>(id), "null method/field id");
+        }
+
+        template<class T> T CheckedResult(JNIEnv* e, T value)
+        {
+            // Preserve the pending exception for AndroidJNI.ExceptionOccurred.
+            return e->ExceptionCheck() ? T{} : value;
         }
 
         // ---- calls and fields: one family per primitive type ---------------------------
@@ -289,13 +302,13 @@ namespace dur::jni
     {                                                                                                                \
         JNIEnv* e = E();                                                                                             \
         return CallOk(e, o, m, "method call on a null object")                                                       \
-            ? ct(e->Call##J##MethodA(reinterpret_cast<jobject>(o), reinterpret_cast<jmethodID>(m), a)) : ct();       \
+            ? ct(CheckedResult(e, e->Call##J##MethodA(reinterpret_cast<jobject>(o), reinterpret_cast<jmethodID>(m), a))) : ct(); \
     }                                                                                                                \
     ct CallStatic##U##MethodUnsafe(intptr_t c, intptr_t m, jvalue* a)                                                \
     {                                                                                                                \
         JNIEnv* e = E();                                                                                             \
         return CallOk(e, c, m, "static call on a null class")                                                        \
-            ? ct(e->CallStatic##J##MethodA(reinterpret_cast<jclass>(c), reinterpret_cast<jmethodID>(m), a)) : ct();  \
+            ? ct(CheckedResult(e, e->CallStatic##J##MethodA(reinterpret_cast<jclass>(c), reinterpret_cast<jmethodID>(m), a))) : ct(); \
     }                                                                                                                \
     ct Get##U##Field(intptr_t o, intptr_t f)                                                                         \
     {                                                                                                                \
@@ -388,7 +401,8 @@ namespace dur::jni
         {
             JNIEnv* e = E();
             return CallOk(e, o, m, "method call on a null object")
-                ? reinterpret_cast<intptr_t>(e->CallObjectMethodA(reinterpret_cast<jobject>(o), reinterpret_cast<jmethodID>(m), a)) : 0;
+                ? reinterpret_cast<intptr_t>(CheckedResult(e, e->CallObjectMethodA(
+                    reinterpret_cast<jobject>(o), reinterpret_cast<jmethodID>(m), a))) : 0;
         }
         // java.lang.Class.forName(String) resolves with the caller's class loader. On a
         // device Unity's main thread is started by the app's Java code, so that loader
@@ -407,21 +421,29 @@ namespace dur::jni
             static ForName f = [e] {
                 ForName r;
                 jclass k = e->FindClass("java/lang/Class");
-                if (!k)
-                {
-                    e->ExceptionClear();
-                    return r;
-                }
-                r.klass = static_cast<jclass>(e->NewGlobalRef(k));
+                if (!k) return r;
                 r.one = e->GetStaticMethodID(k, "forName", "(Ljava/lang/String;)Ljava/lang/Class;");
-                r.three = e->GetStaticMethodID(k, "forName", "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;");
-                jclass up = e->FindClass("com/unity3d/player/UnityPlayer");
-                jmethodID gl = e->GetMethodID(k, "getClassLoader", "()Ljava/lang/ClassLoader;");
-                if (up && gl)
-                    if (jobject l = e->CallObjectMethod(up, gl))
-                        r.loader = e->NewGlobalRef(l);
-                if (e->ExceptionCheck())
-                    e->ExceptionClear();
+                if (r.one)
+                    r.three = e->GetStaticMethodID(k, "forName", "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;");
+                if (r.three)
+                {
+                    if (auto getLoader = e->GetMethodID(k, "getClassLoader", "()Ljava/lang/ClassLoader;"))
+                    {
+                        if (auto up = e->FindClass("com/unity3d/player/UnityPlayer"))
+                        {
+                            if (jobject loader = CheckedResult(e, e->CallObjectMethod(up, getLoader)))
+                            {
+                                r.klass = static_cast<jclass>(e->NewGlobalRef(k));
+                                if (r.klass) r.loader = e->NewGlobalRef(loader);
+                                e->DeleteLocalRef(loader);
+                            }
+                            e->DeleteLocalRef(up);
+                        }
+                        else if (e->ExceptionCheck())
+                            e->ExceptionClear(); // UnityPlayer is optional in the standalone host.
+                    }
+                }
+                e->DeleteLocalRef(k);
                 Log("JNI: Class.forName(String) from the Unity thread resolves with %s",
                     r.loader ? "the class loader of com.unity3d.player.UnityPlayer (the app's)"
                              : "the caller's loader (UnityPlayer not on the class path)");
@@ -436,15 +458,18 @@ namespace dur::jni
             if (!CallOk(e, c, m, "static call on a null class"))
                 return 0;
             const ForName& f = ForNameIds(e);
+            if (e->ExceptionCheck())
+                return 0;
             if (f.loader && f.three && reinterpret_cast<jmethodID>(m) == f.one)
             {
                 jvalue args[3];
                 args[0] = a[0];
                 args[1].z = JNI_TRUE;
                 args[2].l = f.loader;
-                return reinterpret_cast<intptr_t>(e->CallStaticObjectMethodA(f.klass, f.three, args));
+                return reinterpret_cast<intptr_t>(CheckedResult(e, e->CallStaticObjectMethodA(f.klass, f.three, args)));
             }
-            return reinterpret_cast<intptr_t>(e->CallStaticObjectMethodA(reinterpret_cast<jclass>(c), reinterpret_cast<jmethodID>(m), a));
+            return reinterpret_cast<intptr_t>(CheckedResult(e, e->CallStaticObjectMethodA(
+                reinterpret_cast<jclass>(c), reinterpret_cast<jmethodID>(m), a)));
         }
         void* CallStringMethodUnsafe(intptr_t o, intptr_t m, jvalue* a)
         {
@@ -462,13 +487,19 @@ namespace dur::jni
         {
             JNIEnv* e = E();
             if (CallOk(e, o, m, "method call on a null object"))
+            {
                 e->CallVoidMethodA(reinterpret_cast<jobject>(o), reinterpret_cast<jmethodID>(m), a);
+                e->ExceptionCheck();
+            }
         }
         void CallStaticVoidMethodUnsafe(intptr_t c, intptr_t m, jvalue* a)
         {
             JNIEnv* e = E();
             if (CallOk(e, c, m, "static call on a null class"))
+            {
                 e->CallStaticVoidMethodA(reinterpret_cast<jclass>(c), reinterpret_cast<jmethodID>(m), a);
+                e->ExceptionCheck();
+            }
         }
         intptr_t GetObjectField(intptr_t o, intptr_t f)
         {

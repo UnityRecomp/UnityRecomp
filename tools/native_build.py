@@ -27,6 +27,11 @@ Configuration: jogos/GAME/native/<lib without .so>/native.json
   profile    API conventions for varargs and function tables ("lua")
   roots      "pinvoke": the game's P/Invoke entry points the .so exports and the
              host DLL lacks (jogos/GAME/methods.json); or a list of names
+  dinamico   (hybrid tier, tests) functions left untranslated on purpose: a list
+             of names, or {"aleatorio": PERCENT, "semente": N}. Exported roots and
+             host-ABI functions are always translated. At run time
+             UNITYRECOMP_HYBRID=fallback runs them with the dynamic tier
+             (recomp/native/hybrid_tier.cpp, unicorn.dll next to the DLL).
 """
 import concurrent.futures
 import glob
@@ -41,8 +46,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 PY = [sys.executable, "-I"]
 sys.path.insert(0, HERE)
-CLANG = r"C:\msys64\ucrt64\bin\clang-cl.exe"
-OBJDUMP = r"C:\msys64\ucrt64\bin\objdump.exe"
+CLANG = os.environ.get("UNITYRECOMP_CLANG_CL", r"C:\msys64\ucrt64\bin\clang-cl.exe")
+OBJDUMP = os.environ.get("UNITYRECOMP_OBJDUMP", r"C:\msys64\ucrt64\bin\objdump.exe")
 
 
 def run(*args):
@@ -59,6 +64,29 @@ def pinvoke_roots(game_dir, lib, host_dll):
     exports = Library(lib).exports
     host = pe_exports(host_dll) if host_dll else set()
     return sorted(n for n in entry if n in exports and n not in host)
+
+
+def leave_untranslated(nd, an, spec):
+    """Removes functions from functions_translate.json (hybrid tier tests): their
+    callers then reach them through CallImport, which hands them to the dynamic tier."""
+    import random
+    ftp = os.path.join(nd, "functions_translate.json")
+    ft = json.load(open(ftp))
+    keep = set(an["exports_roots"].values()) | {int(a) for a in an["host_abi"]}
+    cands = [f for f in ft["functions"] if f["addr"] not in keep]
+    if isinstance(spec, dict):
+        rnd = random.Random(spec.get("semente", 1))
+        out = {f["addr"] for f in cands if rnd.random() * 100 < float(spec.get("aleatorio", 50))}
+    else:
+        out = {f["addr"] for f in cands if f["name"] in set(spec)}
+    ft["functions"] = [f for f in ft["functions"] if f["addr"] not in out]
+    json.dump(ft, open(ftp, "w"), indent=1)
+    an["address_taken"] = [t for t in an["address_taken"] if t["addr"] not in out]
+    json.dump(an, open(os.path.join(nd, "analysis.json"), "w"), indent=1)
+    names = sorted(f["name"] for f in cands if f["addr"] in out)
+    json.dump(names, open(os.path.join(nd, "dinamico.json"), "w"), indent=1)
+    print("tier dinâmico: %d funções deixadas sem tradução: %s" % (len(names), ", ".join(names[:12])))
+    return an
 
 
 def compile_one(src, obj, flags):
@@ -84,13 +112,24 @@ def main():
     base = libname[:-3] if libname.endswith(".so") else libname
     g = os.path.join(ROOT, "jogos", game)
     nd = os.path.join(g, "native", base)
-    cfg_path = os.path.join(nd, "native.json")
+    # --config FILE: a library outside jogos/ (tests/translator: the translator's own
+    # test library). Analysis files go next to FILE, "library" is relative to it and
+    # the build goes to --out (default: FILE's folder/out)
+    if "--config" in args:
+        cfg_path = os.path.abspath(args[args.index("--config") + 1])
+        nd = os.path.dirname(cfg_path)
+    else:
+        cfg_path = os.path.join(nd, "native.json")
     if not os.path.exists(cfg_path):
         raise SystemExit("falta %s (veja tools/native_build.py)" % cfg_path)
     cfg = json.load(open(cfg_path))
-    lib = os.path.join(g, "apk", cfg["library"])
+    if "--config" in args:
+        lib = os.path.join(nd, cfg["library"])
+        out = os.path.abspath(args[args.index("--out") + 1]) if "--out" in args else os.path.join(nd, "out")
+    else:
+        lib = os.path.join(g, "apk", cfg["library"])
+        out = os.path.join(ROOT, "build", game, "native", base)
     host_dll = os.path.join(ROOT, cfg["host_dll"]) if cfg.get("host_dll") else None
-    out = os.path.join(ROOT, "build", game, "native", base)
     rec = os.path.join(out, "recomp")
     glue = os.path.join(out, "glue")
     objs_dir = os.path.join(out, "obj")
@@ -109,6 +148,9 @@ def main():
         cmd += ["--host-dll", host_dll]
     run(*cmd)
     an = json.load(open(os.path.join(nd, "analysis.json")))
+    dyn = cfg.get("dinamico")
+    if dyn:
+        an = leave_untranslated(nd, an, dyn)
 
     # 2. exception tables, 3. translation
     run(os.path.join(HERE, "recomp", "lsda_elf.py"), lib, os.path.join(nd, "functions.json"), os.path.join(nd, "lsda.json"),
@@ -142,14 +184,16 @@ def main():
     # 5. build
     runtime = os.path.join(ROOT, "recomp", "runtime")
     native = os.path.join(ROOT, "recomp", "native")
-    includes = [runtime, native, os.path.join(ROOT, "recomp", "winbuild"), os.path.join(ROOT, "recomp", "xlat"), rec, glue] + \
+    includes = [runtime, native, os.path.join(ROOT, "recomp", "winbuild"), os.path.join(ROOT, "recomp", "xlat"), rec, glue,
+                os.path.join(ROOT, "recomp", "thirdparty", "unicorn", "include")] + \
                [os.path.join(ROOT, i) for i in cfg.get("include", [])]
     flags = ["--target=x86_64-pc-windows-msvc", "/nologo", "/EHsc", "/MT", "/GS-", "/O1", "/std:c++17", "/Zi",
              "-Wno-everything", "/DNOMINMAX", "/D_CRT_SECURE_NO_WARNINGS", "-mcx16"] + ["/I" + i for i in includes]
     common_headers = glob.glob(os.path.join(runtime, "*.h")) + glob.glob(os.path.join(native, "*.h")) + \
         [os.path.join(rec, "recomp_decls.h")]
     sources = sorted(glob.glob(os.path.join(rec, "*.cpp"))) + [os.path.join(glue, "module_glue.cpp"),
-        os.path.join(runtime, "elf_image.cpp"), os.path.join(native, "native_runtime.cpp"), os.path.join(native, "native_libc.cpp")]
+        os.path.join(runtime, "elf_image.cpp"), os.path.join(native, "native_runtime.cpp"), os.path.join(native, "native_libc.cpp"),
+        os.path.join(native, "hybrid_tier.cpp"), os.path.join(native, "native_android_api.cpp")]
     objs, failed = [], []
     t1 = time.time()
     with concurrent.futures.ThreadPoolExecutor(jobs) as ex:
@@ -167,7 +211,7 @@ def main():
         raise SystemExit("%d fontes falharam" % len(failed))
     print("compilado: %d fontes (%.0fs)" % (len(sources), time.time() - t1))
     dll = os.path.join(out, cfg["dll"])
-    libs = ["kernel32.lib"]
+    libs = ["kernel32.lib", "user32.lib", "gdi32.lib", "opengl32.lib", "winmm.lib"]
     if host_dll:
         host_lib = os.path.join(objs_dir, os.path.splitext(cfg["host_name"])[0] + ".lib")
         r = subprocess.run(["lib.exe", "/nologo", "/def:" + os.path.join(glue, "host.def"), "/machine:x64", "/out:" + host_lib],
@@ -208,6 +252,8 @@ def main():
             shutil.copy2(host_dll, os.path.join(install, cfg["host_name"]))
         shutil.copy2(dll, target)
         shutil.copy2(lib, os.path.join(dst_native, os.path.basename(lib)))
+        if cfg.get("dinamico") or cfg.get("hibrido"):
+            shutil.copy2(os.path.join(ROOT, "recomp", "thirdparty", "unicorn", "lib", "unicorn.dll"), install)
         print("instalado em", install)
     print("dur native %s %s: %.0fs" % (game, libname, time.time() - t0))
 

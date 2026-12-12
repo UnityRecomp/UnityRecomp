@@ -28,6 +28,8 @@ final class HostActivityTask extends DurActivityClientBase {
         final Activity caller;
         final int requestCode;
         volatile boolean finished;
+        boolean started;
+        boolean resumed;
 
         Record(Activity caller, int requestCode) {
             this.caller = caller;
@@ -65,6 +67,10 @@ final class HostActivityTask extends DurActivityClientBase {
         return r;
     }
 
+    static void forget(Record record) {
+        TASK.records.remove(record.token, record);
+    }
+
     private Record record(IBinder token) {
         Record r = token == null ? null : records.get(token);
         if (r == null)
@@ -81,11 +87,13 @@ final class HostActivityTask extends DurActivityClientBase {
 
     @Override public boolean finishActivity(IBinder token, int resultCode, Intent resultData, int finishTask) {
         Record r = record(token);
-        if (r.finished)
-            return true;
-        if (r.activity == null)  // the launcher Activity: finishing it would close the game's window
-            throw Unimplemented.report("finishActivity of the launcher Activity (the Windows window stays open)");
-        r.finished = true;
+        synchronized (r) {
+            if (r.finished)
+                return true;
+            if (r.activity == null)  // the launcher Activity has no auxiliary Activity instance
+                throw Unimplemented.report("finishActivity of the launcher Activity (the Windows window stays open)");
+            r.finished = true;
+        }
         HostActivityLauncher.finish(r, resultCode, resultData);
         return true;
     }

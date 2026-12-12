@@ -148,7 +148,7 @@ public final class DurWebView {
             if (browser.peer == 0) browser.notifyFailure();
             else {
                 android.util.Log.i("dur-host", "WebView2 browser created (JavaScript "
-                        + (browser.settings.getJavaScriptEnabled() ? "on" : "off") + ") for " + shortUrl(browser.initialUrl));
+                        + (browser.settings.getJavaScriptEnabled() ? "on" : "off") + ")");
                 if (browser.clearDiskCacheOnOpen) {
                     browser.clearDiskCacheOnOpen = false;
                     browser.clearCache(browser.peer);  // native: deferred until the browser is ready
@@ -186,8 +186,8 @@ public final class DurWebView {
             return intentLink(url);
         String androidUrl = androidUrl(url);
         boolean overridden = !byApp && !post && client != null && client.shouldOverrideUrlLoading(view, androidUrl);
-        android.util.Log.i("dur-host", "WebView navigation (" + (byApp ? "loadUrl" : post ? "form POST" : "page") + "): "
-                + shortUrl(androidUrl) + (overridden ? " -> taken by the app's WebViewClient" : ""));
+        android.util.Log.i("dur-host", "WebView navigation (" + (byApp ? "loadUrl" : post ? "form POST" : "page") + ")"
+                + (overridden ? " taken by the app's WebViewClient" : ""));
         if (overridden) return true;
         handler.post(() -> {
             if (!destroyed && client != null) client.onPageStarted(view, androidUrl, null);
@@ -212,19 +212,19 @@ public final class DurWebView {
         try {
             intent = android.content.Intent.parseUri(url, android.content.Intent.URI_INTENT_SCHEME);
         } catch (java.net.URISyntaxException malformed) {
-            android.util.Log.w("dur-host", "WebView intent: link not parsed, ignored: " + shortUrl(url));
+            android.util.Log.w("dur-host", "WebView intent: malformed link ignored");
             return true;
         }
         String own = view.getContext().getPackageName();
         String target = intent.getDataString();
         if (intent.getPackage() != null && !intent.getPackage().equals(own)) {
-            android.util.Log.w("dur-host", "WebView intent: link for package " + intent.getPackage() + " ignored");
+            android.util.Log.w("dur-host", "WebView intent: link for another package ignored");
             return true;
         }
         intent.addCategory(android.content.Intent.CATEGORY_BROWSABLE);
         intent.setComponent(null);
         intent.setSelector(null);
-        android.util.Log.i("dur-host", "WebView intent: link (handled as Chrome does) -> " + shortUrl(target));
+        android.util.Log.i("dur-host", "WebView intent: processing link");
         if (target != null && client != null && client.shouldOverrideUrlLoading(view, target)) {
             android.util.Log.i("dur-host", "  taken by the app's WebViewClient");
             return true;
@@ -237,7 +237,7 @@ public final class DurWebView {
                 android.util.Log.i("dur-host", "  started as an Intent");
             } catch (android.content.ActivityNotFoundException none) {
                 if (fallback != null && peer != 0 && (fallback.startsWith("https://") || fallback.startsWith("http://"))) {
-                    android.util.Log.i("dur-host", "  no activity for it; loading its browser_fallback_url " + shortUrl(fallback));
+                    android.util.Log.i("dur-host", "  no activity for it; loading its fallback");
                     navigate(peer, fallback);
                 } else {
                     android.util.Log.w("dur-host", "  no activity handles it and it has no fallback URL");
@@ -254,16 +254,16 @@ public final class DurWebView {
         // a navigation the app took over (shouldOverrideUrlLoading) or stopped (stopLoading)
         // ends as canceled; Android reports neither to onReceivedError
         if (url != null && !success && status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED) {
-            android.util.Log.i("dur-host", "WebView navigation canceled: " + shortUrl(androidUrl(url)));
+            android.util.Log.i("dur-host", "WebView navigation canceled");
             return;
         }
         if (url == null && !success) readyFailed = true;
         if (success)
-            android.util.Log.i("dur-host", "WebView page finished: " + shortUrl(androidUrl(url)));
+            android.util.Log.i("dur-host", "WebView page finished");
         else
             android.util.Log.e("dur-host", url == null
-                    ? "WebView2 browser not created (" + (status == 0 ? "no window/runtime" : String.format("HRESULT 0x%08x", status)) + ") for " + initialUrl
-                    : "WebView2 navigation failed: " + shortUrl(androidUrl(url)) + " (COREWEBVIEW2_WEB_ERROR_STATUS " + status + ")");
+                    ? "WebView2 browser not created (" + (status == 0 ? "no window/runtime" : String.format("HRESULT 0x%08x", status)) + ")"
+                    : "WebView2 navigation failed (code " + status + ")");
         handler.post(() -> {
             if (destroyed || client == null) return;
             if (success) {
@@ -274,20 +274,6 @@ public final class DurWebView {
                         "WebView2 could not load the page", url == null ? initialUrl : androidUrl(url));
             }
         });
-    }
-
-    /** The URL with every parameter value hidden (query strings and fragments carry tokens); keys stay. */
-    private static String shortUrl(String url) {
-        if (url == null) return null;
-        int start = url.length();
-        for (char c : new char[] {'?', '#'}) {
-            int i = url.indexOf(c);
-            if (i >= 0 && i < start) start = i;
-        }
-        int intent = url.indexOf("#Intent;");
-        String params = intent < 0 ? url.substring(start) : url.substring(start, intent);
-        String tail = intent < 0 ? "" : url.substring(intent).replaceAll("((?:^|;)[SBbilfsd]\\.[^=;]*)=[^;]*", "$1=…");
-        return url.substring(0, start) + params.replaceAll("=[^&#;]*", "=…") + tail;
     }
 
     private static String browserUrl(String url) {

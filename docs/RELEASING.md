@@ -1,22 +1,7 @@
-# Publishing v0.1.0
+# Publishing a source release
 
-The public source tree is prepared for branch `main`. Use a GitHub identity you have authorized for public commits. GitHub lists its no-reply address in account email settings. Set the name and email in the local repository configuration using your approved values. [GitHub commit email documentation](https://docs.github.com/en/account-and-profile/how-tos/email-preferences/setting-your-commit-email-address)
+Compare the candidate with the last public tag. Record code changes in the changelog and document the scope of the actual checks in the compatibility matrix.
 
-~~~bat
-git config --local user.name "YOUR PUBLIC DISPLAY NAME"
-git config --local user.email "YOUR GITHUB NO-REPLY ADDRESS"
-git status --short
-git diff --cached --stat
-git commit -m "Prepare UnityRecomp v0.1.0 experimental release"
-git tag -a v0.1.0 -m "UnityRecomp v0.1.0 Experimental Release"
-~~~
+Stage the reviewed source, original test fixtures and documentation. Scan the index and commit metadata for private identifiers, credentials, game files and proprietary dependencies. Check Git blob sizes before pushing.
 
-When you are ready to authorize publication, create an empty GitHub repository named UnityRecomp. Use the repository URL for your chosen owner, then publish the branch and tag. [GitHub instructions for importing local code](https://docs.github.com/en/migrations/importing-source-code/using-the-command-line-to-import-source-code/adding-locally-hosted-code-to-github)
-
-~~~bat
-git remote add origin https://github.com/YOUR-OWNER/UnityRecomp.git
-git push -u origin main
-git push origin v0.1.0
-~~~
-
-Use `v0.1.0` for the release tag, mark the GitHub release as a pre-release, take release notes from [CHANGELOG.md](../CHANGELOG.md) and attach `UnityRecomp-v0.1.0.zip`. Publish the source ZIP and review the GitHub asset list before submitting. [GitHub release documentation](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository)
+Push the reviewed commit and version tag to the existing repository. Create the GitHub release for that tag with the corresponding release notes. GitHub generates source archives from the tag. For experimental versions, mark the release as a pre-release. [GitHub Releases](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository)

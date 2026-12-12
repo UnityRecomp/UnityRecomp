@@ -13,6 +13,7 @@
 #include <windows.h>
 
 using namespace dur::jni;
+bool RegisterLocalParcelTestNatives(JNIEnv*);
 
 int main(int argc, char** argv)
 {
@@ -80,5 +81,17 @@ int main(int argc, char** argv)
     }
     const bool delivered = e->CallStaticBooleanMethod(probe, callbackPassed) == JNI_TRUE;
     printf("  %s Handler callback from Android UI ran on the Unity thread\n", delivered ? "ok  " : "FAIL");
-    return pass && delivered ? 0 : 1;
+    if (!pass || !delivered)
+        return 1;
+    if (argc < 8) return 0;
+    if (!RegisterLocalParcelTestNatives(e))
+    {
+        e->ExceptionDescribe();
+        return 1;
+    }
+    jclass local = e->FindClass("dur/android/LocalFrameworkProbe");
+    jmethodID runLocal = local ? e->GetStaticMethodID(local, "run", "()V") : nullptr;
+    if (runLocal) e->CallStaticVoidMethod(local, runLocal);
+    if (e->ExceptionCheck()) { e->ExceptionDescribe(); return 1; }
+    return runLocal ? 0 : 1;
 }

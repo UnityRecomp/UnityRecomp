@@ -228,6 +228,28 @@ namespace recomp
         d = r;
     }
 
+    // "Long" operations (smull/umull/smlal/umlal/smlsl/umlsl/saddl/uaddl/ssubl/usubl
+    // and their "2" forms): both operands widened from the low (Part 0) or high
+    // (Part 1) half, combined (Op 0 multiply, 1 add, 2 subtract) and stored (Acc 0),
+    // added to (Acc 1) or subtracted from (Acc -1) the destination lanes. Elem >= 0:
+    // the second operand is one lane of b (by-element form). The widened product
+    // always fits To, so the arithmetic is done in the unsigned type U (modular,
+    // no signed overflow).
+    template <typename To, typename U, typename From, int N, int Part, int Op, int Acc>
+    inline void LongOp(V128& d, const V128& a, const V128& b, int elem)
+    {
+        V128 r{};
+        for (int i = 0; i < N; i++)
+        {
+            U x = U(To(Lane<From>(a, Part * N + i)));
+            U y = U(To(Lane<From>(b, elem >= 0 ? elem : Part * N + i)));
+            U v = Op == 0 ? U(x * y) : Op == 1 ? U(x + y) : U(x - y);
+            U old = U(Lane<To>(d, i));
+            Lane<To>(r, i) = To(Acc == 0 ? v : Acc > 0 ? U(old + v) : U(old - v));
+        }
+        d = r;
+    }
+
     template <int N, int Part>
     inline void Fcvtl(V128& d, const V128& a)
     {

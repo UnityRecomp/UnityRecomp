@@ -18,7 +18,7 @@ set "ANDROID_NDK_HOME=D:\Android\ndk\27.2.12479018"
 setup.bat
 ~~~
 
-`setup.bat` creates `.venv`, installs the Python packages, finds a JDK or retrieves the Microsoft JDK 21 ZIP into `downloads/` and `ext/`, and obtains the Java support JARs below. Use `setup.bat uno` from the repository root for an independent environment under `variants/uno/`. Install MSVC, MSYS2, NDK, Unity and the UNO-specific SDKs separately. Unicorn has no imports in the distributed pipeline. The core Unity bundle handling implements LZ4 block decoding in Python.
+`setup.bat` creates `.venv`, installs the Python packages, finds a JDK or retrieves the Microsoft JDK 21 ZIP into `downloads/` and `ext/`, and obtains the Java support JARs below. Use `setup.bat uno` from the repository root for an independent environment under `variants/uno/`. Install MSVC, MSYS2, NDK, Unity and the UNO-specific SDKs separately. The core Unity bundle handling implements LZ4 block decoding in Python.
 
 If binaries already resolve on `PATH`, `UNITYRECOMP_MSYS2_BIN` is optional. To select tools individually, use `UNITYRECOMP_CLANG` as the path to clang without `.exe` and use `UNITYRECOMP_CLANG_CL`, `UNITYRECOMP_CXXFILT` and `UNITYRECOMP_OBJDUMP` as executable names or full paths. `ANDROID_NDK_ROOT` is a fallback for `ANDROID_NDK_HOME`. The reference builder accepts `--ndk` and `--clang` on direct invocation. It tries the Windows sysroot first and accepts a locally supplied Linux NDK sysroot for the same reference build.
 
@@ -45,3 +45,9 @@ Run `dur.bat novo GAME INPUT` to populate `jogos/GAME/verificacao.json`. This re
 | `unity/<version>/windowsstandalonesupport/Variations/` | The x64 non-development IL2CPP variation from the Windows support module, usually under `Editor/Data/PlaybackEngines/WindowsStandaloneSupport/Variations/`. Preserve the variation's relative layout, including `WindowsPlayer.exe`, `UnityPlayer.dll`, `Data/`, baselib and the baselib import library if supplied. |
 
 In the original workspace, 2019.4.9f1 and 2019.4.30f1 had IL2CPP sources and `win64_nondevelopment_il2cpp`. For 2021.3.56f2, 2022.3.62f2, 2022.3.62f3 and 2022.3.68f1, the local sources were paired with `win64_player_nondevelopment_il2cpp`. The local 2022.3.76f1 folder held the Windows player module only. Local module presence does not establish compatibility. Each application requires its own exact Unity version.
+
+## Independent regressions
+
+Run `dur.bat test-tradutor` with MSVC, clang-cl, the Python packages and the Android NDK. Run `dur.bat test-hibrido` after the translator regression. Obtain the Windows x64 Unicorn 2.1.4 DLL from its upstream distribution and place it at `recomp/thirdparty/unicorn/lib/unicorn.dll`. The same DLL is required by `test-hibrido-android`, whose documented loader limitation is in the compatibility matrix. [Unicorn 2.1.4](https://github.com/unicorn-engine/unicorn/releases/tag/2.1.4)
+
+`dur.bat test-jni` uses the JDK and the Android framework test JAR from the Java dependency section. `python tools/sf_convert.py --selftest` runs the standalone SerializedFile check.

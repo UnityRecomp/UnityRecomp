@@ -100,6 +100,24 @@ namespace recomp
     // context after the call (x0 / v0 hold the result).
     void EnterGuest(Function f, Ctx& c);
 
+    // ---- hybrid tier (hybrid_tier.cpp; off unless UNITYRECOMP_HYBRID is set) ----
+    // the dynamic tier is on (Unicorn loaded, image mapped)
+    bool HybridActive();
+    // `hostAddress` is guest code of the image the dynamic tier can run
+    // (not an import stub); false when the tier is off
+    bool HybridCanRun(uint64_t hostAddress);
+    // runs the guest code at `hostAddress` dynamically until it returns
+    void HybridCall(Ctx& c, uint64_t hostAddress);
+    // mode "dyn": runs translated function f dynamically instead; false otherwise
+    bool HybridEnter(Function f, Ctx& c);
+    // x64 entry point (up to 8 integer arguments) for a guest function without translation
+    uint64_t HybridThunk(uint64_t hostAddress);
+    // Runs the guest function at image offset `guest` on this thread's guest
+    // stack: translated, or dynamic with the hybrid tier. False when neither.
+    bool RunGuestAt(uint64_t guest, Ctx& c);
+    // the function can be run by RunGuestAt
+    bool GuestRunnable(uint64_t guest);
+
     // Records the first calls of an exported function with its integer
     // arguments (and the text of those that point at a readable C string).
     void NativeTraceCall(const char* name, int count, const uint64_t* args, uint64_t result, bool hasResult);
@@ -111,6 +129,8 @@ namespace recomp
     // Binds imports by name (native_libc.cpp): handler for a libc / pthread /
     // C++ ABI symbol, or nullptr. Data imports: host storage or 0.
     Function LibcImport(const char* name);
+    // Android system APIs (native_android_api.cpp): EGL, GLES, AAudio, liblog; or nullptr
+    Function AndroidApiImport(const char* name);
     // svc #0 in translated code (tools/recomp/arm64_recomp.py, --guest-eh)
     void GuestSyscall(Ctx& c, uint64_t pc);
     // the module's ARM64 .so on the host

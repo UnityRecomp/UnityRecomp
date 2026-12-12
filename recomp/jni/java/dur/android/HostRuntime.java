@@ -125,6 +125,7 @@ public final class HostRuntime {
         String published = publishToUnity();
         if (Boolean.getBoolean("dur.java.activityOnCreate"))
             published += "; " + runActivityOnCreate();
+        HostRuntimeIntegrationProbe.launch(context);
         return published + "; Application " + context.application.getClass().getName() + notes[0]
                 + "; Android UI " + mainThread + ", Unity JVM caller " + Thread.currentThread()
                 + ", Unity caller has Looper=" + (Looper.myLooper() != null)

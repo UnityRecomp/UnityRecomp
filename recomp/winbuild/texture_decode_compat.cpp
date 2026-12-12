@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <atomic>
+#include <algorithm>
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -207,11 +208,14 @@ namespace
     // a row stride of dstWidth texels; texels past dstWidth/dstHeight are dropped.
     void DecodeImage(int fmt, int width, int height, const uint8_t* src, int dstWidth, int dstHeight, uint8_t* dst)
     {
-        const int bx = (width + 3) / 4, by = (height + 3) / 4;
+        if (width <= 0 || height <= 0 || dstWidth <= 0 || dstHeight <= 0) return;
+        const int bx = (width - 1) / 4 + 1, by = (height - 1) / 4 + 1;
+        const int blocksX = std::min(bx, (dstWidth - 1) / 4 + 1);
+        const int blocksY = std::min(by, (dstHeight - 1) / 4 + 1);
         const int blockBytes = (fmt == 47 || fmt == 43 || fmt == 44) ? 16 : 8;
         uint8_t texels[64];
-        for (int yb = 0; yb < by; ++yb)
-            for (int xb = 0; xb < bx; ++xb)
+        for (int yb = 0; yb < blocksY; ++yb)
+            for (int xb = 0; xb < blocksX; ++xb)
             {
                 const uint8_t* blk = src + (size_t(yb) * bx + xb) * blockBytes;
                 switch (fmt)
@@ -232,17 +236,12 @@ namespace
                     break;
                 }
                 }
-                for (int y = 0; y < 4; ++y)
-                {
-                    const int py = yb * 4 + y;
-                    if (py >= dstHeight) break;
-                    for (int x = 0; x < 4; ++x)
-                    {
-                        const int px = xb * 4 + x;
-                        if (px >= dstWidth) break;
-                        memcpy(dst + (size_t(py) * dstWidth + px) * 4, texels + (y * 4 + x) * 4, 4);
-                    }
-                }
+                const int blockX = xb * 4, blockY = yb * 4;
+                const int rows = std::min(4, dstHeight - blockY);
+                const size_t rowBytes = size_t(std::min(4, dstWidth - blockX)) * 4;
+                auto output = dst + (size_t(blockY) * dstWidth + blockX) * 4;
+                for (int y = 0; y < rows; ++y)
+                    memcpy(output + size_t(y) * dstWidth * 4, texels + y * 16, rowBytes);
             }
     }
 

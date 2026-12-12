@@ -20,6 +20,26 @@ namespace dur::jni::android
         using StartBrowser = HRESULT (STDAPICALLTYPE *)(PCWSTR, PCWSTR, ICoreWebView2EnvironmentOptions*,
             ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler*);
 
+        void LogNavigation(ICoreWebView2NavigationCompletedEventArgs* args)
+        {
+            ComPtr<ICoreWebView2NavigationCompletedEventArgs2> withHttp;
+            int http = 0;
+            BOOL success = FALSE;
+            COREWEBVIEW2_WEB_ERROR_STATUS error = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+            UINT64 id = 0;
+            const bool hasHttp = SUCCEEDED(args->QueryInterface(IID_PPV_ARGS(&withHttp))) &&
+                                 SUCCEEDED(withHttp->get_HttpStatusCode(&http));
+            args->get_IsSuccess(&success);
+            args->get_WebErrorStatus(&error);
+            args->get_NavigationId(&id);
+            SYSTEMTIME utc{};
+            GetSystemTime(&utc);
+            dur::jni::Log("WebView2 %04u-%02u-%02uT%02u:%02u:%02u.%03uZ navigation=%llu success=%d http=%d web_error=%d",
+                unsigned(utc.wYear), unsigned(utc.wMonth), unsigned(utc.wDay), unsigned(utc.wHour),
+                unsigned(utc.wMinute), unsigned(utc.wSecond), unsigned(utc.wMilliseconds),
+                static_cast<unsigned long long>(id), success != FALSE, hasHttp ? http : -1, int(error));
+        }
+
         struct Browser
         {
             JNIEnv* env;
@@ -64,8 +84,15 @@ namespace dur::jni::android
 
             ~Browser()
             {
-                if (controller) controller->Close();
+                CloseController();
                 if (target) env->DeleteGlobalRef(target);
+            }
+
+            void CloseController()
+            {
+                if (controller) controller->Close();
+                view.Reset();
+                controller.Reset();
             }
 
             // status: the COREWEBVIEW2_WEB_ERROR_STATUS of a navigation, or the HRESULT of a failed setup step
@@ -140,10 +167,12 @@ namespace dur::jni::android
                 auto url = std::move(pending);
                 pending.clear();
                 appNavigation = true;
-                if (FAILED(view->Navigate(url.c_str())))
+                const HRESULT result = view->Navigate(url.c_str());
+                if (FAILED(result))
                 {
                     appNavigation = false;
-                    Result(url.c_str(), false);
+                    dur::jni::Log("WebView2 Navigate failed: HRESULT 0x%08lx", static_cast<unsigned long>(result));
+                    Result(url.c_str(), false, result);
                 }
             }
         };
@@ -190,16 +219,30 @@ namespace dur::jni::android
                 {
                     auto state = reference.lock();
                     if (!state) return S_OK;
+                    if (!IsWindow(owner)) { state->Result(nullptr, false, HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE)); return S_OK; }
                     if (FAILED(result) || !environment) { state->Result(nullptr, false, FAILED(result) ? result : E_POINTER); return S_OK; }
                     state->environment = environment;
                     auto ready = Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
-                        [reference](HRESULT result, ICoreWebView2Controller* controller) -> HRESULT
+                        [reference, owner](HRESULT result, ICoreWebView2Controller* controller) -> HRESULT
                         {
                             auto state = reference.lock();
-                            if (!state) { if (controller) controller->Close(); return S_OK; }
-                            if (FAILED(result) || !controller ||
-                                FAILED(controller->get_CoreWebView2(&state->view)))
+                            if (!state || !IsWindow(owner))
                             {
+                                if (controller) controller->Close();
+                                if (state) state->Result(nullptr, false, HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE));
+                                return S_OK;
+                            }
+                            if (FAILED(result) || !controller)
+                            {
+                                if (controller) controller->Close();
+                                state->Result(nullptr, false, FAILED(result) ? result : E_POINTER);
+                                return S_OK;
+                            }
+                            state->controller = controller;
+                            result = controller->get_CoreWebView2(&state->view);
+                            if (FAILED(result) || !state->view)
+                            {
+                                state->CloseController();
                                 state->Result(nullptr, false, FAILED(result) ? result : E_POINTER);
                                 return S_OK;
                             }
@@ -210,6 +253,7 @@ namespace dur::jni::android
                                 FAILED(settings->put_IsWebMessageEnabled(FALSE)) ||
                                 FAILED(settings->put_AreDevToolsEnabled(FALSE)))
                             {
+                                state->CloseController();
                                 state->Result(nullptr, false);
                                 return S_OK;
                             }
@@ -218,11 +262,11 @@ namespace dur::jni::android
                                 ComPtr<ICoreWebView2Settings2> agent;
                                 if (FAILED(settings.As(&agent)) || FAILED(agent->put_UserAgent(state->userAgent.c_str())))
                                 {
+                                    state->CloseController();
                                     state->Result(nullptr, false);
                                     return S_OK;
                                 }
                             }
-                            state->controller = controller;
                             state->Layout();
                             EventRegistrationToken token{};
                             auto navigating = Callback<ICoreWebView2NavigationStartingEventHandler>(
@@ -263,6 +307,7 @@ namespace dur::jni::android
                                 {
                                     auto state = reference.lock();
                                     if (!state) return S_OK;
+                                    LogNavigation(args);
                                     wchar_t* source = nullptr;
                                     BOOL success = FALSE;
                                     COREWEBVIEW2_WEB_ERROR_STATUS status = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
@@ -279,21 +324,36 @@ namespace dur::jni::android
                                     auto state = reference.lock();
                                     return state ? state->ReadAsset(args) : S_OK;
                                 });
+                            auto processFailed = Callback<ICoreWebView2ProcessFailedEventHandler>(
+                                [reference](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs* args) -> HRESULT
+                                {
+                                    if (auto state = reference.lock())
+                                    {
+                                        COREWEBVIEW2_PROCESS_FAILED_KIND kind{};
+                                        if (SUCCEEDED(args->get_ProcessFailedKind(&kind)))
+                                            dur::jni::Log("WebView2 process failure: kind=%d", int(kind));
+                                    }
+                                    return S_OK;
+                                });
                             if (FAILED(state->view->AddWebResourceRequestedFilter(L"https://android-apk.invalid/*",
                                     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)) ||
                                 FAILED(state->view->add_WebResourceRequested(readAsset.Get(), &token)) ||
                                 FAILED(state->view->add_NavigationStarting(navigating.Get(), &token)) ||
                                 FAILED(state->view->add_NavigationCompleted(complete.Get(), &token)))
                             {
+                                state->CloseController();
                                 state->Result(nullptr, false);
                                 return S_OK;
                             }
+                            if (FAILED(state->view->add_ProcessFailed(processFailed.Get(), &token)))
+                                dur::jni::Log("WebView2 process failure event is unavailable");
                             if (std::exchange(state->clearDiskCache, false)) state->ClearDiskCache();
                             state->Navigate();
                             return S_OK;
                         });
-                    if (FAILED(environment->CreateCoreWebView2Controller(owner, ready.Get())))
-                        state->Result(nullptr, false);
+                    const HRESULT controllerResult = environment->CreateCoreWebView2Controller(owner, ready.Get());
+                    if (FAILED(controllerResult))
+                        state->Result(nullptr, false, controllerResult);
                     return S_OK;
                 });
             if (FAILED(create(nullptr, profile.c_str(), nullptr, envReady.Get()))) return 0;

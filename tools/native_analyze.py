@@ -303,9 +303,15 @@ def scan(lib, funcs):
                         calls[a].add(("data", tgt))
                 elif not n:
                     calls[a].add(("data", slot))
-            elif m == "adr" and ops[1].type == capstone.arm64.ARM64_OP_IMM and ops[1].imm in starts:
-                taken.add(ops[1].imm)
-                calls[a].add(("ref", ops[1].imm))
+            elif m == "adr" and ops[1].type == capstone.arm64.ARM64_OP_IMM:
+                if ops[1].imm in starts:
+                    taken.add(ops[1].imm)
+                    calls[a].add(("ref", ops[1].imm))
+                else:
+                    # the linker relaxes adrp+add into nop+adr when the target is
+                    # within 1 MB: a table of function pointers reached this way
+                    # (tests/translator `indirect`) must be followed like adrp+add
+                    calls[a].add(("data", ops[1].imm))
     return calls, taken | lib.data_refs
 
 

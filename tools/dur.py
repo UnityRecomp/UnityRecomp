@@ -285,6 +285,26 @@ USAGE = """usage: dur.bat COMANDO JOGO [ARQUIVO]
                       recompila uma biblioteca ARM64 genérica do jogo (ex.: libxlua.so) numa
                       DLL Windows x64 (jogos/JOGO/native/LIB/native.json; tools/native_build.py)
   test-jni            testes automáticos da ponte AndroidJNI -> JVM (sem jogo)
+  test-tradutor       autoteste do tradutor ARM64 -> x64 com funções próprias (tests/translator),
+                      comparadas bit a bit com o mesmo código compilado nativamente
+  test-hibrido [--so-medir] [--ms N]
+                      tier híbrido: tradução estática + dinâmica (Unicorn) no mesmo módulo,
+                      validada com os casos do tradutor -> reports/hibrido/
+  test-hibrido-android [--so T1,T2]
+                      biblioteca Android própria (NDK) no tier híbrido: relocações, TLS,
+                      threads, callbacks, arquivos, JNI (JVM real), EGL/GLES, AAudio, entrada
+  diag                executável de diagnóstico dos componentes (ETC/EAC, GLES, exceções,
+                      tradutor) -> reports/diag/
+  parcial JOGO [--amostra N] [--sem-build]
+                      EXPERIMENTAL: etapas que não dependem da metadata (jogos com metadata
+                      protegida); nada é decifrado -> jogos/JOGO/parcial, reports/PARCIAL_JOGO.md
+                      --versao V: referência de runtime de outra versão (motores modificados)
+  experimental JOGO [--reusar] [--so ETAPAS] [--versoes V1,V2] [--segundos N]
+                      EXPERIMENTAL forçado: todas as etapas independentes da metadata
+                      (dados, conversor 22->17, layout x versões oficiais, camada de
+                      compatibilidade do fork, tradutor, parcial, player de diagnóstico
+                      com o runtime oficial da versão base, JNI, rede); falhas
+                      recuperáveis ficam registradas -> reports/EXPERIMENTAL_JOGO.md
 
 Unity universal (não precisam de jogos/JOGO; JOGO pode ser caminho de APK/XAPK ou nome do inventário):
   scan PASTA          inventário de APKs/XAPKs -> reports/unity_inventory.{json,csv,md}
@@ -335,6 +355,31 @@ def main():
         return
     if len(sys.argv) >= 2 and sys.argv[1] == "test-jni":
         run(os.path.join(HERE, "test_jni.py"))
+        return
+    if len(sys.argv) >= 2 and sys.argv[1] == "test-tradutor":
+        run(os.path.join(HERE, "translator_selftest.py"), *sys.argv[2:])
+        return
+    if len(sys.argv) >= 2 and sys.argv[1] == "test-hibrido-android":
+        run(os.path.join(HERE, "hybrid_android_test.py"), *sys.argv[2:])
+        return
+    if len(sys.argv) >= 2 and sys.argv[1] == "test-hibrido":
+        run(os.path.join(HERE, "hybrid_selftest.py"), *sys.argv[2:])
+        return
+    if len(sys.argv) >= 2 and sys.argv[1] == "diag":
+        run(os.path.join(HERE, "dur_diag.py"), *sys.argv[2:])
+        return
+    if len(sys.argv) >= 3 and sys.argv[1] == "parcial":
+        # experimental, apart from the normal pipeline: never writes pipeline.json,
+        # methods.json or build/GAME (tools/parcial.py)
+        os.environ['UNITYRECOMP_LAYOUT_UNITY'] = (sys.argv[sys.argv.index("--versao") + 1] if "--versao" in sys.argv else
+                                                  open(os.path.join(ROOT, 'jogos', sys.argv[2], 'unity.txt'),
+                                                       encoding='utf-8-sig').read().strip())
+        run(os.path.join(HERE, "parcial.py"), *sys.argv[2:])
+        return
+    if len(sys.argv) >= 3 and sys.argv[1] == "experimental":
+        # forced experimental compilation (tools/experimental.py): every metadata-independent
+        # stage, recoverable failures recorded and skipped; never touches build/GAME or run/GAME
+        run(os.path.join(HERE, "experimental.py"), *sys.argv[2:])
         return
     if len(sys.argv) < 3:
         raise SystemExit(USAGE)

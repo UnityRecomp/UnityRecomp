@@ -48,7 +48,8 @@ def main():
     os.makedirs(probe_classes, exist_ok=True)
     subprocess.run([os.path.join(jdk, "bin", "javac.exe"), "-encoding", "UTF-8", "-nowarn", "-cp",
                     android_all + os.pathsep + host_jar, "-d", probe_classes,
-                    os.path.join(tests, "android", "AndroidHostProbe.java")], check=True)
+                    os.path.join(tests, "android", "AndroidHostProbe.java"),
+                    os.path.join(tests, "android", "LocalFrameworkProbe.java")], check=True)
     props = os.path.join(out, "android.properties")
     java_runtime.android_properties(os.path.basename(android_all), props)
     exe3 = os.path.join(out, "android_host_test.exe")
@@ -61,6 +62,7 @@ def main():
                         # WebView -> WebView2); linked as in build_gameassembly.py
                         os.path.join(jni, "android_graphics.cpp"), os.path.join(jni, "android_dialog_window.cpp"),
                         os.path.join(jni, "android_webview.cpp"),
+                        os.path.join(jni, "local_parcel.cpp"),
                         "user32.lib", "gdi32.lib", "advapi32.lib", "ole32.lib", "oleaut32.lib", "shell32.lib"],
                        capture_output=True, text=True)
     if r.returncode:
@@ -72,7 +74,8 @@ def main():
     sdk = {"9": 28, "10": 29, "11": 30, "12": 31, "13": 33, "14": 34, "15": 35, "16": 36}.get(release, 34)
     data = os.path.join(out, "android_data")
     cp = os.pathsep.join([host_jar, android_all, probe_classes])
-    run3 = subprocess.run([exe3, os.path.join(jdk, "bin", "server", "jvm.dll"), cp, props, data, str(sdk), release])
+    run3 = subprocess.run([exe3, os.path.join(jdk, "bin", "server", "jvm.dll"), cp, props, data, str(sdk), release,
+                           "--local-parcel"])
     failed = failed or run3.returncode != 0
     sys.exit(1 if failed else 0)
 

@@ -174,6 +174,10 @@ def main():
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) - 2))
     ap.add_argument("--recomp-jobs", type=int, default=0)
     ap.add_argument("--clang-cl", default=r"C:\msys64\ucrt64\bin\clang-cl.exe")
+    # runtime-only builds (dur.bat parcial): the metadata version the Unity sources
+    # accept and the scripting profile, given instead of read from the game's files
+    ap.add_argument("--metadata-version", type=int, help="metadata version of the runtime (default: the game's file)")
+    ap.add_argument("--net-profile", choices=("auto", "net35", "net4"), default="auto")
     a = ap.parse_args()
     L = os.path.abspath(a.unity_il2cpp)
     # Boehm GC: external/bdwgc since 2019, external/boehmgc in 2018 (same layout)
@@ -195,7 +199,9 @@ def main():
     game_dir = os.path.dirname(os.path.abspath(a.game_config))
     meta = os.path.join(game_dir, "apk", "assets", "bin", "Data", "Managed", "Metadata", "global-metadata.dat")
     md_version = 24
-    if os.path.exists(meta):
+    if a.metadata_version is not None:
+        md_version = a.metadata_version
+    elif os.path.exists(meta):
         import struct
         md_version = struct.unpack("<Ii", open(meta, "rb").read(8))[1]
     # Unity 2021+: libil2cpp needs baselib (headers here, the DLL ships with the player)
@@ -211,7 +217,10 @@ def main():
     from il2cpp_versions import gc_defines
     il2cpp_flags += gc_defines(game_dir)  # incremental GC + write barriers, as the game was built
     from il2cpp_versions import net_defines
-    il2cpp_flags += net_defines(game_dir)  # .NET 4.x, or nothing for the legacy .NET 3.5 runtime
+    if a.net_profile == "auto":
+        il2cpp_flags += net_defines(game_dir)  # .NET 4.x, or nothing for the legacy .NET 3.5 runtime
+    elif a.net_profile == "net4":
+        il2cpp_flags += ["/DNET_4_0=1"]
     gc_flags = common + ["/O2", f"/I{L}/external/{GC}/include", f"/I{L}/external/{GC}/libatomic_ops/src",
                          "/DNDEBUG", "/DGC_NOT_DLL", "/DALL_INTERIOR_POINTERS=1", "/DGC_GCJ_SUPPORT=1",
                          "/DJAVA_FINALIZATION=1", "/DNO_EXECUTE_PERMISSION=1", "/DGC_NO_THREADS_DISCOVERY=1",
