@@ -24,7 +24,7 @@ namespace recomp
             // everything the runtime writes to stderr (traps, fatal errors)
             // lands next to the log instead of being lost
             _wfreopen((dir + L"unityrecomp_stderr.log").c_str(), L"w", stderr);
-            return _wfopen((dir + L"unityrecomp_recomp.log").c_str(), L"w");
+            return _wfopen((dir + L"unityrecomp.log").c_str(), L"w");
         }
     }
 

@@ -31,7 +31,7 @@ public static class DurInput {
 }
 "@
 $log = "$run\player.log"
-Remove-Item $log, "$run\unityrecomp_recomp.log" -ErrorAction SilentlyContinue
+Remove-Item $log, "$run\unityrecomp.log" -ErrorAction SilentlyContinue
 $p = Start-Process -FilePath "$run\$Game.exe" -ArgumentList "-logFile `"$log`" $PlayerArgs" -WorkingDirectory $run -PassThru
 Start-Sleep -Seconds $Wait
 $n = 0
@@ -56,4 +56,4 @@ foreach ($c in ($Clicks -split ";" | Where-Object { $_ })) {
     & powershell -ExecutionPolicy Bypass -File "$root\tools\capture.ps1" -ProcessId $p.Id -Out "$run\test_$n.png"
 }
 if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force; "closed after test" } else { "game exited: $($p.ExitCode)" }
-Get-Content "$run\unityrecomp_recomp.log" -ErrorAction SilentlyContinue | Select-String "FATAL|engine compat" | Select-Object -Last 3
+Get-Content "$run\unityrecomp.log" -ErrorAction SilentlyContinue | Select-String "FATAL|engine compat" | Select-Object -Last 3

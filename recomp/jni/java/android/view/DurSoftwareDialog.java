@@ -28,13 +28,21 @@ public final class DurSoftwareDialog {
     }
     private final View decor;
     private final Handler handler;
-    private final Runnable tick = this::frame;
+    private final Runnable tick = () -> {
+        try {
+            frame();
+        } catch (RuntimeException | Error failure) {
+            android.util.Log.e("dur-host", "Android dialog frame failed", failure);
+            throw failure;
+        }
+    };
     private long handle;
     private long downTime;
     private Bitmap bitmap;
     private int[] pixels;
     private int width, height;
     private boolean tracedLayout;
+    private int frames;
 
     private DurSoftwareDialog(View decor) {
         this.decor = decor;
@@ -63,7 +71,12 @@ public final class DurSoftwareDialog {
         if (windows.containsKey(view))
             throw new IllegalStateException("View already has a native window");
         DurSoftwareDialog window = new DurSoftwareDialog(view);
-        window.open(params);
+        try {
+            window.open(params);
+        } catch (RuntimeException | Error failure) {
+            android.util.Log.e("dur-host", "Android dialog window failed to open", failure);
+            throw failure;
+        }
         windows.put(view, window);
     }
 
@@ -98,6 +111,48 @@ public final class DurSoftwareDialog {
             throw new IllegalStateException("Unable to create the Windows dialog");
         }
         handler.post(tick);
+    }
+
+    /**
+     * The frame clock of legacy view Animations (View.startAnimation).
+     *
+     * On a device ViewRootImpl owns the window's AttachInfo, whose mDrawingTime
+     * is the time each frame is drawn at; ViewGroup.dispatchDraw hands it to
+     * Animation.getTransformation. ViewRootImpl cannot be built here (it creates
+     * SurfaceFlinger surfaces), so the decor is not attached and draws at time 0.
+     * Advancing time by the real time elapsed between frames is the same as
+     * moving every started animation's start time back by it: done here for each
+     * animation in the tree (AnimationSet children included), without
+     * Animation.setStartTime, which would restart it and its listeners.
+     */
+    private static final Field animationStart = animationStartField();
+    private long lastFrame = -1;
+
+    private static Field animationStartField() {
+        try {
+            Field field = android.view.animation.Animation.class.getDeclaredField("mStartTime");
+            field.setAccessible(true);
+            return field;
+        } catch (NoSuchFieldException exception) {
+            throw new IllegalStateException("The framework Animation start time could not be located", exception);
+        }
+    }
+
+    private void advanceAnimations(View view, long elapsed) throws IllegalAccessException {
+        if (view.getAnimation() != null)
+            advance(view.getAnimation(), elapsed);
+        if (view instanceof ViewGroup group)
+            for (int index = 0; index < group.getChildCount(); index++)
+                advanceAnimations(group.getChildAt(index), elapsed);
+    }
+
+    private static void advance(android.view.animation.Animation animation, long elapsed) throws IllegalAccessException {
+        long start = animationStart.getLong(animation);
+        if (start != android.view.animation.Animation.START_ON_FIRST_FRAME)
+            animationStart.setLong(animation, start - elapsed);
+        if (animation instanceof android.view.animation.AnimationSet set)
+            for (var child : set.getAnimations())
+                advance(child, elapsed);
     }
 
     private void close() {
@@ -135,14 +190,36 @@ public final class DurSoftwareDialog {
             decor.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
                           View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY));
         decor.layout(0, 0, width, height);
-        if (!tracedLayout && android.os.SystemProperties.getBoolean("dur.window.layout_trace", false)) {
+        if (!tracedLayout && frames >= 59 && android.os.SystemProperties.getBoolean("dur.window.layout_trace", false)) {
             tracedLayout = true;
             traceLayout(decor, 0);
         }
         bitmap.eraseColor(Color.WHITE);
+        long now = SystemClock.uptimeMillis();
+        if (lastFrame >= 0) {
+            try {
+                advanceAnimations(decor, now - lastFrame);
+            } catch (IllegalAccessException e) {
+                throw new IllegalStateException(e);
+            }
+        }
+        lastFrame = now;
         decor.draw(new Canvas(bitmap));
         if (handle == 0)
             return;
+        // Diagnostics: dur.window.frame_dump=DIR saves the 60th frame Android drew
+        // (before it reaches Win32) as DIR/dialog-<window>.png
+        if (++frames == 60) {
+            String dump = android.os.SystemProperties.get("dur.window.frame_dump", "");
+            if (!dump.isEmpty()) {
+                try (var out = new java.io.FileOutputStream(new java.io.File(dump, "dialog-" + Long.toHexString(handle) + ".png"))) {
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, out);
+                    android.util.Log.i("dur-host", "Android dialog frame saved to " + dump);
+                } catch (java.io.IOException e) {
+                    android.util.Log.w("dur-host", "Android dialog frame dump failed: " + e);
+                }
+            }
+        }
         bitmap.getPixels(pixels, 0, width, 0, 0, width, height);
         presentWindow(handle, pixels);
         updateBrowsers(decor, handle, true);
@@ -158,7 +235,17 @@ public final class DurSoftwareDialog {
         }
         android.util.Log.i("dur-host", "Android layout " + " ".repeat(depth) + name
                 + " bounds=" + view.getLeft() + "," + view.getTop() + "-" + view.getRight() + "," + view.getBottom()
-                + " visible=" + view.getVisibility() + " alpha=" + view.getAlpha());
+                + " visible=" + view.getVisibility() + " alpha=" + view.getAlpha()
+                + " translation=" + view.getTranslationX() + "," + view.getTranslationY()
+                + " scale=" + view.getScaleX() + "," + view.getScaleY()
+                + " bg=" + (view.getBackground() == null ? "-" : view.getBackground().getClass().getSimpleName())
+                + " fg=" + (view.getForeground() == null ? "-" : view.getForeground().getClass().getSimpleName())
+                + " willNotDraw=" + view.willNotDraw() + " layer=" + view.getLayerType()
+                + " anim=" + (view.getAnimation() == null ? "-" : view.getAnimation().getClass().getSimpleName()
+                        + "(start=" + view.getAnimation().getStartTime() + " ended=" + view.getAnimation().hasEnded() + ")")
+                + " drawingTime=" + view.getDrawingTime() + " now=" + android.view.animation.AnimationUtils.currentAnimationTimeMillis()
+                + (view.getBackground() instanceof android.graphics.drawable.ColorDrawable c ? " color=" + Integer.toHexString(c.getColor()) : "")
+                + (view instanceof android.widget.TextView t ? " text=" + t.getText().length() + "ch textColor=" + Integer.toHexString(t.getCurrentTextColor()) : ""));
         if (view instanceof ViewGroup group)
             for (int i = 0; i < group.getChildCount(); i++)
                 traceLayout(group.getChildAt(i), depth + 1);
@@ -261,4 +348,15 @@ public final class DurSoftwareDialog {
     }
 
     public static native float systemRefreshRate();
+
+    /**
+     * ViewRootImpl.requestInvalidateRootRenderNode() from DecorView (WindowBindings):
+     * the hardware renderer redraws the window's root RenderNode. A window the host draws has
+     * no ViewRootImpl and no RenderNode: frame() draws its whole view tree into the bitmap
+     * on every tick, so the request is already met there.
+     */
+    public static void requestInvalidateRootRenderNode(ViewRootImpl root) {
+        if (root != null)
+            root.requestInvalidateRootRenderNode();
+    }
 }

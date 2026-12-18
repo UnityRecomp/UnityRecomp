@@ -46,6 +46,9 @@ namespace recomp
     int GuestSelect(const GuestException& e, const GuestCatch* clauses, size_t count, bool cleanup);
     // Enters a landing pad: x0 = exception handle, x1 = selector.
     void LandingGuest(Ctx& c, const GuestException& e, int selector);
+    // The thrown type (mangled name) and, for a std::exception of the guest's
+    // C++ library, its what(): for diagnostics of an exception nothing caught.
+    std::string GuestExceptionDescription(const GuestException& e);
 
     // ---- floating point control and status (mrs/msr fpcr, fpsr) -------------
     uint64_t GuestFpcr();

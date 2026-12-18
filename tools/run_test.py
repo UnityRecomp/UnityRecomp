@@ -241,7 +241,7 @@ def main():
     a = ap.parse_args()
     run = os.path.join(ROOT, "run", a.game)
     exe = os.path.join(run, a.game + ".exe")
-    logs = {"recomp": os.path.join(run, "unityrecomp_recomp.log"), "stderr": os.path.join(run, "unityrecomp_stderr.log"),
+    logs = {"recomp": os.path.join(run, "unityrecomp.log"), "stderr": os.path.join(run, "unityrecomp_stderr.log"),
             "player": os.path.join(run, "Player.log")}
     for p in logs.values():
         if os.path.exists(p):

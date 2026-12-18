@@ -26,13 +26,15 @@ final class HostActivityTask extends DurActivityClientBase {
         final IBinder token = new Binder();
         volatile Activity activity;
         final Activity caller;
+        final String who;        // the caller's Fragment (mWho) that asked, or null
         final int requestCode;
         volatile boolean finished;
         boolean started;
         boolean resumed;
 
-        Record(Activity caller, int requestCode) {
+        Record(Activity caller, String who, int requestCode) {
             this.caller = caller;
+            this.who = who;
             this.requestCode = requestCode;
         }
     }
@@ -54,15 +56,15 @@ final class HostActivityTask extends DurActivityClientBase {
     /** Token of the launcher Activity (no caller). */
     static IBinder attach() {
         install();
-        Record r = new Record(null, -1);
+        Record r = new Record(null, null, -1);
         TASK.records.put(r.token, r);
         return r.token;
     }
 
     /** Record of an Activity this app starts itself (caller null and requestCode < 0: not for a result). */
-    static Record register(Activity caller, int requestCode) {
+    static Record register(Activity caller, String who, int requestCode) {
         install();
-        Record r = new Record(caller, requestCode);
+        Record r = new Record(caller, who, requestCode);
         TASK.records.put(r.token, r);
         return r;
     }

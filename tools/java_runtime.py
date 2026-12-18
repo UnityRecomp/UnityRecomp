@@ -123,7 +123,9 @@ GENERATED_BASES = (("android.content.Context", "android.content.DurUnimplemented
                    ("android.os.storage.IStorageManager$Stub", "dur.android.gen.DurStorageManagerBase"),
                    ("android.app.usage.IStorageStatsManager$Stub", "dur.android.gen.DurStorageStatsManagerBase"),
                    ("android.app.INotificationManager$Stub", "dur.android.gen.DurNotificationManagerBase"),
-                   ("android.content.pm.IPackageManager$Stub", "dur.android.gen.DurIPackageManagerBase"))
+                   ("android.content.pm.IPackageManager$Stub", "dur.android.gen.DurIPackageManagerBase"),
+                   ("android.hardware.input.IInputManager$Stub", "dur.android.gen.DurIInputManagerBase"),
+                   ("android.content.IContentService$Stub", "dur.android.gen.DurIContentServiceBase"))
 
 
 # framework classes that read files of the device image by literal path (java_gen SystemPaths)
@@ -227,6 +229,8 @@ def android_path_jars(jdk, apk_jars, out_dir):
             subprocess.run([os.path.join(jdk, "bin", "java.exe"), "-cp", os.pathsep.join([work, asm]),
                             "dur.android.gen.AndroidPathsRewriter", *pairs, "--", *apk_jars], check=True)
     return outs
+
+
 def streaming_assets_of(run):
     """GAME_Data/StreamingAssets of a run folder (written by `dados`), or None."""
     for d in os.listdir(run):
@@ -482,13 +486,8 @@ def main():
         build_host_jar(jdk, dst, host)
         # android.webkit.WebView of the host is a WebView2 browser (recomp/jni/android_webview.cpp):
         # the game loads WebView2Loader.dll from its own folder (the WebView2 SDK, x64)
-        loader = os.path.join(ROOT, "downloads", "webview2-1.0.3856.49", "WebView2Loader.dll")
-        if os.path.isfile(loader):
-            target = os.path.join(run, "WebView2Loader.dll")
-            if not os.path.isfile(target) or os.path.getsize(target) != os.path.getsize(loader):
-                shutil.copy2(loader, target)
-        else:
-            print("aviso: %s ausente; WebView do Android não abre neste jogo" % loader)
+        import native_deps
+        native_deps.install_file(os.path.join(native_deps.webview2_sdk(), "WebView2Loader.dll"), run)
         classpath += [os.path.relpath(host, run), os.path.relpath(dst, run)]
         for dep in ROBOLECTRIC_DEPS:
             local = os.path.join(jdir, "android", dep)
@@ -586,8 +585,10 @@ def main():
     if package and os.path.isfile(pipeline):
         with open(pipeline, encoding="utf-8") as f:
             game_config = json.load(f)
-        if game_config.get("java_game_looper") and not game_config.get("java_unity_looper"):
-            cfg.append("option=-Ddur.java.gameLooper=true")  # UNO: HostRuntime.prepareGameThread
+        # UnityMain is a Looper thread on every device, so Java code called from C# may create
+        # Handlers on it (HostRuntime.prepareGameThread). "java_game_looper": false turns it off.
+        if game_config.get("java_game_looper", True) and not game_config.get("java_unity_looper"):
+            cfg.append("option=-Ddur.java.gameLooper=true")
         if game_config.get("java_activity_oncreate"):
             cfg.append("option=-Ddur.java.activityOnCreate=true")  # HostRuntime.runActivityOnCreate
         if game_config.get("java_unity_looper"):

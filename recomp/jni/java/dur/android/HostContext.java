@@ -179,16 +179,33 @@ public class HostContext extends DurUnimplementedContext {
         }
     }
 
+    /** The style a theme resource id stands for: the application's theme or the platform default for 0. */
+    int themeStyle(int resourceId) {
+        int style = resourceId;
+        if (style == 0 && app != null)
+            style = app.applicationTheme;
+        return Resources.selectDefaultTheme(style, app != null ? app.targetSdk : android.os.Build.VERSION.SDK_INT);
+    }
+
     @Override public synchronized Resources.Theme getTheme() {
         if (theme == null) {
-            int style = themeResource;
-            if (style == 0 && app != null)
-                style = app.applicationTheme;
-            style = Resources.selectDefaultTheme(style, app != null ? app.targetSdk : android.os.Build.VERSION.SDK_INT);
             theme = getResources().newTheme();
-            theme.applyStyle(style, true);
+            theme.applyStyle(themeStyle(themeResource), true);
         }
         return theme;
+    }
+
+    @Override public int getThemeResId() { return themeResource; }
+
+    // ---- Context.createConfigurationContext: the app with an overridden Configuration
+    Context configurationContext(Configuration override) {
+        return new HostConfigurationContext(this, getResources().getConfiguration(), override);
+    }
+
+    @Override public Context createConfigurationContext(Configuration overrideConfiguration) {
+        if (overrideConfiguration == null)
+            throw new IllegalArgumentException("overrideConfiguration must not be null");
+        return configurationContext(overrideConfiguration);
     }
 
     @Override public synchronized Resources getResources() {

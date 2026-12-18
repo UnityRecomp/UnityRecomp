@@ -20,9 +20,12 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-NDK = os.environ.get("ANDROID_NDK_HOME") or os.environ.get("ANDROID_NDK_ROOT") or os.path.join(ROOT, "deps", "ndk", "android-ndk-r27c")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import toolchain  # noqa: E402
+
+NDK = toolchain.ndk()
 NDK_BIN = os.path.join(NDK, "toolchains", "llvm", "prebuilt", "windows-x86_64", "bin")
-CLANG_CL = os.environ.get("UNITYRECOMP_CLANG_CL", r"C:\msys64\ucrt64\bin\clang-cl.exe")
+CLANG_CL = toolchain.clang_cl()
 SRC = os.path.join(ROOT, "tests", "translator")
 OUT = os.path.join(ROOT, "build", "tradutor_teste")
 

@@ -39,8 +39,9 @@ from elftools.elf.relocation import RelocationSection
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from elf_functions import Image, functions  # noqa: E402
+import toolchain  # noqa: E402
 
-OBJDUMP = r"C:\msys64\ucrt64\bin\objdump.exe"
+OBJDUMP = toolchain.objdump()
 
 # C++ ABI entry points the native-module runtime implements on the host
 # (recomp/native/native_runtime.cpp): exceptions are thrown and caught as host

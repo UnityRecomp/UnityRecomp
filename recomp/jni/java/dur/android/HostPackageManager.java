@@ -303,8 +303,10 @@ final class HostPackageManager extends DurPackageManagerBase {
             JSONObject declaration = entry.getValue();
             if (!kind.equals(declaration.optString("kind")))
                 continue;
-            if (component != null ? !component.getClassName().equals(entry.getKey())
-                                  : !matchesAnyFilter(intent, declaration.optJSONArray("filters"), defaultOnly))
+            int match = component != null
+                    ? (component.getClassName().equals(entry.getKey()) ? android.content.IntentFilter.MATCH_CATEGORY_EMPTY : -1)
+                    : matchFilters(intent, declaration.optJSONArray("filters"), defaultOnly);
+            if (match < 0)
                 continue;
             boolean enabled = componentEnabled(entry.getKey(), declaration);
             if (!enabled && (flags & MATCH_DISABLED_COMPONENTS) == 0)
@@ -325,6 +327,8 @@ final class HostPackageManager extends DurPackageManagerBase {
                     fill(ai, entry.getKey(), enabled, exported, flags);
                     ai.permission = permission;
                     ai.theme = declaration.optInt("theme", 0);
+                    if (declaration.has("targetActivity"))
+                        ai.targetActivity = declaration.optString("targetActivity");
                     ri.activityInfo = ai;
                     break;
                 }
@@ -340,7 +344,7 @@ final class HostPackageManager extends DurPackageManagerBase {
                 }
             }
             if (component == null)
-                ri.match = android.content.IntentFilter.MATCH_CATEGORY_EMPTY;
+                ri.match = match;
             found.add(ri);
         }
         return found;
@@ -355,56 +359,123 @@ final class HostPackageManager extends DurPackageManagerBase {
         ci.exported = exported;
     }
 
-    private static boolean matchesAnyFilter(Intent intent, org.json.JSONArray filters, boolean defaultOnly) {
-        if (filters == null)
-            return false;  // a component without filters is reached only explicitly
-        for (int i = 0; i < filters.length(); i++) {
-            JSONObject f = filters.optJSONObject(i);
-            if (f != null && matchesFilter(intent, f)
-                    && (!defaultOnly || contains(f.optJSONArray("categories"), Intent.CATEGORY_DEFAULT)))
-                return true;
-        }
-        return false;
-    }
-
-    private static boolean contains(org.json.JSONArray values, String value) {
-        if (values == null)
-            return false;
-        for (int i = 0; i < values.length(); i++)
-            if (value.equals(values.optString(i)))
-                return true;
-        return false;
-    }
-
-    private static boolean matchesFilter(Intent intent, JSONObject f) {
+    /** An <intent-filter> of the manifest (app.json "filters") as Android's IntentFilter. */
+    private static android.content.IntentFilter intentFilter(JSONObject f) {
+        android.content.IntentFilter filter = new android.content.IntentFilter();
         org.json.JSONArray actions = f.optJSONArray("actions");
-        String action = intent.getAction();
-        if (action != null && !contains(actions, action))  // AOSP IntentFilter.match: no action matches any
-            return false;
-        if (intent.getCategories() != null)
-            for (String category : intent.getCategories())
-                if (!contains(f.optJSONArray("categories"), category))
-                    return false;
-        org.json.JSONArray schemes = f.optJSONArray("schemes"), types = f.optJSONArray("types");
-        boolean filterHasData = (schemes != null && schemes.length() > 0) || (types != null && types.length() > 0);
-        android.net.Uri data = intent.getData();
-        String type = intent.getType();
-        if (!filterHasData)
-            return data == null && type == null;
-        if (type != null && !contains(types, type))
-            return false;
-        if (data != null && data.getScheme() != null && schemes != null && schemes.length() > 0) {
-            if (!contains(schemes, data.getScheme()))
-                return false;
-            org.json.JSONArray hosts = f.optJSONArray("hosts");
-            if (hosts != null && hosts.length() > 0 && (data.getHost() == null || !contains(hosts, data.getHost())))
-                return false;
+        for (int i = 0; actions != null && i < actions.length(); i++)
+            filter.addAction(actions.optString(i));
+        org.json.JSONArray categories = f.optJSONArray("categories");
+        for (int i = 0; categories != null && i < categories.length(); i++)
+            filter.addCategory(categories.optString(i));
+        org.json.JSONArray data = f.optJSONArray("data");
+        for (int i = 0; data != null && i < data.length(); i++) {
+            JSONObject d = data.optJSONObject(i);
+            if (d == null)
+                continue;
+            if (d.has("scheme"))
+                filter.addDataScheme(d.optString("scheme"));
+            if (d.has("host"))
+                filter.addDataAuthority(d.optString("host"), d.has("port") ? String.valueOf(d.opt("port")) : null);
+            if (d.has("path"))
+                filter.addDataPath(d.optString("path"), android.os.PatternMatcher.PATTERN_LITERAL);
+            if (d.has("pathPrefix"))
+                filter.addDataPath(d.optString("pathPrefix"), android.os.PatternMatcher.PATTERN_PREFIX);
+            if (d.has("pathPattern"))
+                filter.addDataPath(d.optString("pathPattern"), android.os.PatternMatcher.PATTERN_SIMPLE_GLOB);
+            if (d.has("mimeType")) {
+                try {
+                    filter.addDataType(d.optString("mimeType"));
+                } catch (android.content.IntentFilter.MalformedMimeTypeException e) {
+                    // PackageParser rejects the filter the same way
+                }
+            }
         }
-        return data != null || type != null;
+        filter.setPriority(f.optInt("priority", 0));
+        return filter;
+    }
+
+    /** IntentFilter.match of the component's filters: the first match (>= 0), or < 0. */
+    private int matchFilters(Intent intent, org.json.JSONArray filters, boolean defaultOnly) {
+        for (int i = 0; filters != null && i < filters.length(); i++) {  // no filters: reached only explicitly
+            android.content.IntentFilter filter = intentFilter(filters.optJSONObject(i));
+            if (defaultOnly && !filter.hasCategory(Intent.CATEGORY_DEFAULT))
+                continue;
+            int match = filter.match(intent.getAction(), intent.resolveTypeIfNeeded(context.getContentResolver()),
+                    intent.getScheme(), intent.getData(), intent.getCategories(), "HostPackageManager");
+            if (match >= 0)
+                return match;
+        }
+        return -1;
     }
 
     @Override public List<ResolveInfo> queryIntentServices(Intent intent, ResolveInfoFlags flags) {
         return queryIntentServices(intent, (int) flags.getValue());
+    }
+
+    /** Installed from the files given to the recompiler, never as an instant app. */
+    @Override public boolean isInstantApp() {
+        return false;
+    }
+
+    @Override public boolean isInstantApp(String packageName) {
+        return false;
+    }
+
+    /** The app's services, as its manifest declares them. */
+    @Override public android.content.pm.ServiceInfo getServiceInfo(ComponentName component, int flags)
+            throws NameNotFoundException {
+        JSONObject declaration = component == null || !own(component.getPackageName()) ? null
+                : app.components.get(component.getClassName());
+        if (declaration == null || !"service".equals(declaration.optString("kind")))
+            throw new NameNotFoundException(String.valueOf(component));
+        boolean enabled = componentEnabled(component.getClassName(), declaration);
+        if (!enabled && (flags & MATCH_DISABLED_COMPONENTS) == 0)
+            throw new NameNotFoundException(String.valueOf(component));
+        android.content.pm.ServiceInfo si = new android.content.pm.ServiceInfo();
+        si.name = component.getClassName();
+        si.packageName = app.packageName;
+        si.processName = app.packageName;
+        si.enabled = enabled;
+        si.exported = declaration.optBoolean("exported", false);
+        si.permission = declaration.optString("permission", null);
+        si.applicationInfo = applicationInfo(flags);
+        if ((flags & PackageManager.GET_META_DATA) != 0)
+            Unimplemented.report("ServiceInfo.metaData of " + si.name + ": <service> meta-data is not read from the manifest");
+        return si;
+    }
+
+    @Override public android.content.pm.ServiceInfo getServiceInfo(ComponentName component, ComponentInfoFlags flags)
+            throws NameNotFoundException {
+        return getServiceInfo(component, (int) flags.getValue());
+    }
+
+    /** The app's broadcast receivers, as its manifest declares them. */
+    @Override public android.content.pm.ActivityInfo getReceiverInfo(ComponentName component, int flags)
+            throws NameNotFoundException {
+        JSONObject declaration = component == null || !own(component.getPackageName()) ? null
+                : app.components.get(component.getClassName());
+        if (declaration == null || !"receiver".equals(declaration.optString("kind")))
+            throw new NameNotFoundException(String.valueOf(component));
+        boolean enabled = componentEnabled(component.getClassName(), declaration);
+        if (!enabled && (flags & MATCH_DISABLED_COMPONENTS) == 0)
+            throw new NameNotFoundException(String.valueOf(component));
+        android.content.pm.ActivityInfo ri = new android.content.pm.ActivityInfo();
+        ri.name = component.getClassName();
+        ri.packageName = app.packageName;
+        ri.processName = app.packageName;
+        ri.enabled = enabled;
+        ri.exported = declaration.optBoolean("exported", false);
+        ri.permission = declaration.optString("permission", null);
+        ri.applicationInfo = applicationInfo(flags);
+        if ((flags & PackageManager.GET_META_DATA) != 0)
+            Unimplemented.report("ActivityInfo.metaData of receiver " + ri.name + ": <receiver> meta-data is not read from the manifest");
+        return ri;
+    }
+
+    @Override public android.content.pm.ActivityInfo getReceiverInfo(ComponentName component, ComponentInfoFlags flags)
+            throws NameNotFoundException {
+        return getReceiverInfo(component, (int) flags.getValue());
     }
 
     /** The app's activities, as its manifest declares them (component-level meta-data is not read). */
@@ -418,7 +489,11 @@ final class HostPackageManager extends DurPackageManagerBase {
         ai.processName = app.packageName;
         JSONObject declaration = app.components.get(ai.name);
         ai.enabled = declaration == null || componentEnabled(ai.name, declaration);
-        ai.theme = declaration == null ? 0 : declaration.optInt("theme", 0);  // android:theme of the <activity>
+        // android:theme of the <activity>; getThemeResource() falls back to the application's
+        ai.theme = declaration == null ? 0 : declaration.optInt("theme", 0);
+        ai.exported = declaration != null && declaration.optBoolean("exported", false);
+        if (declaration != null && declaration.has("targetActivity"))
+            ai.targetActivity = declaration.optString("targetActivity");
         ai.applicationInfo = applicationInfo(flags);
         if ((flags & PackageManager.GET_META_DATA) != 0)
             Unimplemented.report("ActivityInfo.metaData of " + ai.name + ": <activity> meta-data is not read from the manifest");

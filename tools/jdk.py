@@ -46,9 +46,9 @@ def find_jdk():
     j = shutil.which("java")
     if j:
         cands.append(os.path.dirname(os.path.dirname(os.path.realpath(j))))
-    for pat in (r"C:\Program Files\Microsoft\jdk-*", r"C:\Program Files\Eclipse Adoptium\jdk-*",
-                r"C:\Program Files\Java\jdk*", r"C:\Program Files\Zulu\zulu-*", r"C:\Program Files\Android\Android Studio\jbr"):
-        cands += sorted(glob.glob(pat), reverse=True)
+    program_files = os.environ.get("ProgramW6432") or os.environ.get("ProgramFiles") or r"C:\Program Files"
+    for pat in ("Microsoft/jdk-*", "Eclipse Adoptium/jdk-*", "Java/jdk*", "Zulu/zulu-*", "Android/Android Studio/jbr"):
+        cands += sorted(glob.glob(os.path.join(program_files, pat)), reverse=True)
     cands += sorted(glob.glob(os.path.join(EXT, "jdk-*")), reverse=True)
     for c in cands:
         if _ok(c):

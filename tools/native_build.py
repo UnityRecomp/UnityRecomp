@@ -46,8 +46,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 PY = [sys.executable, "-I"]
 sys.path.insert(0, HERE)
-CLANG = os.environ.get("UNITYRECOMP_CLANG_CL", r"C:\msys64\ucrt64\bin\clang-cl.exe")
-OBJDUMP = os.environ.get("UNITYRECOMP_OBJDUMP", r"C:\msys64\ucrt64\bin\objdump.exe")
+import toolchain  # noqa: E402
+
+CLANG = toolchain.clang_cl()
+OBJDUMP = toolchain.objdump()
 
 
 def run(*args):

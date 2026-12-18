@@ -15,8 +15,9 @@ import glob, json, os, re, subprocess, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from elf_functions import Image
+import toolchain
 
-CXXFILT = r"C:\msys64\ucrt64\bin\c++filt.exe"
+CXXFILT = toolchain.cxxfilt()
 
 # Runtime functions whose arguments differ between the Android build and the
 # native Windows libil2cpp (or that are private there): hand-written adapters

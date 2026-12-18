@@ -42,12 +42,19 @@ final class HostApp {
         apkPath = resolveApk(j.optString("apk", null));
         JSONArray splits = j.optJSONArray("splits");
         int splitCount = splits == null ? 0 : splits.length();
+        // Android's package parser publishes splits ordered by name (ApkLite /
+        // PackageParser sort them), and callers rely on it: Play Core finds an
+        // install-time asset pack with Arrays.binarySearch(PackageInfo.splitNames).
+        // Keep each path next to its name while sorting.
+        JSONObject[] ordered = new JSONObject[splitCount];
+        for (int i = 0; i < splitCount; i++)
+            ordered[i] = splits.getJSONObject(i);
+        java.util.Arrays.sort(ordered, java.util.Comparator.comparing((JSONObject s) -> s.optString("name")));
         splitNames = new String[splitCount];
         splitPaths = new String[splitCount];
         for (int i = 0; i < splitCount; i++) {
-            JSONObject split = splits.getJSONObject(i);
-            splitNames[i] = split.getString("name");
-            splitPaths[i] = resolveApk(split.getString("apk"));
+            splitNames[i] = ordered[i].getString("name");
+            splitPaths[i] = resolveApk(ordered[i].getString("apk"));
         }
         nativeLibraryDir = resolveApk(j.optString("nativeLibraryDir", null));
         launcherActivity = j.isNull("launcher") ? null : j.optString("launcher", null);

@@ -17,7 +17,18 @@ UnityRecomp targets Android ARM64 Unity IL2CPP builds and Windows x64. An engine
 
 Older Unity releases have separate compatibility profiles. Mono uses a separate player path. Unity 3.x, 4.x, 5.x and 2017 entries describe analysis and catalog coverage. Verify the exact Unity patch, changeset, backend and architecture with `dur.bat unity detect`.
 
+## UNO
+
+| Version | Evidence | Scope |
+| --- | --- | --- |
+| 1.18.8765 | Built with the v0.3.0 UNO variant plus local fixes that v0.3.1 includes. It reached the main menu, played a tutorial match, downloaded content and completed a Mattel login. | Local test of the variant, not of v0.3.1. Full online matches, audio and controls remain unverified. Google login does not work. |
+| 1.18.8765 with v0.3.1 | Analysis, translation (217,045 functions) and runtime bindings completed without any file written for the game. `deps` detected MMKV, xLua, WebView and the ANR canary library. | The compilation was stopped before it finished. Building, running and the plugin builds are untested. |
+| 1.18.7042 | Historical test of the variant reached the privacy dialog. | Not retested with v0.3.1. |
+
 ## Regression evidence
+
+- v0.3.1 passed the translator regression (35 cases, 14,595 executions), 96 JNI checks with 193/193 internal-call coverage, the Android host tests, the hybrid runtime in its four functional modes and the SerializedFile self-test.
+- The runtime function signatures added in v0.3.1 identified the same five functions in UNO 1.18.8765 and Racing Fever (2022.3.11f1). Racing Fever was not built with this version.
 
 - The public source candidate's independent ARM64 translator passed 35 cases and 14,595 executions against native Windows results. The SerializedFile 22 → 17 round-trip self-test passed. The hybrid runtime passed 35 cases and 16 benchmark outputs in each of the four functional modes. The control with dynamic fallback disabled failed as expected.
 - The candidate passed 96 JNI checks, reported 193/193 internal-call coverage and passed the framework-host smoke test. Local WebView2 and socket loopback probes exercised certificate validation and preservation of HTTP 503. The historical results used the original local development workspace.

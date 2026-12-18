@@ -52,6 +52,25 @@ public final class StubGen {
          .append("package ").append(pkg).append(";\n\n")
          .append("@SuppressWarnings({\"unchecked\", \"rawtypes\", \"deprecation\"})\n")
          .append("public class ").append(simple).append(" extends ").append(type(base)).append(" {\n");
+        // the base's constructors (AIDL Stubs of Android 14 also take a PermissionEnforcer,
+        // and their default constructor builds one from ActivityThread's system context)
+        for (java.lang.reflect.Constructor<?> c : base.getDeclaredConstructors()) {
+            int mod = c.getModifiers();
+            if (!Modifier.isPublic(mod) && !Modifier.isProtected(mod))
+                continue;
+            StringBuilder params = new StringBuilder(), args = new StringBuilder();
+            Class<?>[] ps = c.getParameterTypes();
+            for (int i = 0; i < ps.length; i++) {
+                params.append(i > 0 ? ", " : "").append(type(ps[i])).append(" a").append(i);
+                args.append(i > 0 ? ", " : "").append('a').append(i);
+            }
+            StringBuilder throwsList = new StringBuilder();
+            for (Class<?> ex : c.getExceptionTypes())
+                throwsList.append(throwsList.length() == 0 ? " throws " : ", ").append(type(ex));
+            s.append("    ").append(Modifier.isPublic(mod) ? "public " : "protected ").append(simple)
+             .append('(').append(params).append(')').append(throwsList)
+             .append(" {\n        super(").append(args).append(");\n    }\n");
+        }
         Set<String> seen = new HashSet<>();
         int count = 0;
         // abstract methods declared along the class chain, then those inherited from

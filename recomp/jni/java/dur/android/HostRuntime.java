@@ -106,7 +106,10 @@ public final class HostRuntime {
                 } catch (RuntimeException | Error error) {
                     // Report exception types and stack frames without SDK messages or event payloads.
                     for (Throwable cause = error; cause != null; cause = cause.getCause()) {
-                        android.util.Log.e("dur-host", "Android main Looper failed: " + cause.getClass().getName());
+                        // A NullPointerException message is the JVM's description of the
+                        // failing bytecode (helpful NPE), not SDK data
+                        android.util.Log.e("dur-host", "Android main Looper failed: " + cause.getClass().getName()
+                                + (cause instanceof NullPointerException && cause.getMessage() != null ? ": " + cause.getMessage() : ""));
                         for (StackTraceElement frame : cause.getStackTrace())
                             android.util.Log.e("dur-host", "  at " + frame);
                     }

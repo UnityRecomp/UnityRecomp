@@ -112,6 +112,8 @@ def analyze(game):
     if sibs:
         run(T("sibling_names.py"), g, *sibs, J("sibling_names.json"))
         run(T("merge_names.py"), J("sibling_names.json"), J("runtime_names.json"))
+    # what is still unnamed and has an unmistakable body (runtime_signatures.py)
+    run(T("runtime_signatures.py"), so, J("functions.json"), J("generated.json"), J("runtime_names.json"))
     if os.path.exists(J("manual_names.json")):
         run(T("merge_names.py"), J("manual_names.json"), J("runtime_names.json"))
     # Generated code also lives in .text outside every table (Unity 2021+:
@@ -132,15 +134,24 @@ def analyze(game):
         json.dump(gdoc, open(J("generated.json"), "w"))
         print("  %d address-taken .text functions added to the generated code" % len(new))
         run(T("elf_interface.py"), so, J("interface.json"), J("functions.json"), J("generated.json"))
-    # generated functions in .text are not runtime
-    gen = set(json.load(open(J("generated.json")))["generated"])
-    f = json.load(open(J("functions.json")))
-    for x in f["functions"]:
-        if x["addr"] in gen and x["sec"] == ".text":
-            x["sec"] = "gen.text"
-    json.dump(f, open(J("functions_gen.json"), "w"))
-    run(T("runtime_frontier.py"), so, J("functions_gen.json"), J("interface.json"), J("runtime_names.json"),
-        J("frontier.json"), "--exclude", J("imports_excluded.txt"))
+    for last in (False, False, False, True):
+        # generated functions in .text are not runtime
+        gen = set(json.load(open(J("generated.json")))["generated"])
+        f = json.load(open(J("functions.json")))
+        for x in f["functions"]:
+            if x["addr"] in gen and x["sec"] == ".text":
+                x["sec"] = "gen.text"
+        json.dump(f, open(J("functions_gen.json"), "w"))
+        run(T("runtime_frontier.py"), so, J("functions_gen.json"), J("interface.json"), J("runtime_names.json"),
+            J("frontier.json"), "--exclude", J("imports_excluded.txt"))
+        if last:
+            break
+        # generated helpers outside every table and not address-taken (finally
+        # lambdas and the like): translated with the rest of the game's code
+        run(T("classify_frontier.py"), game, "--apply", "--no-backup")
+        if set(json.load(open(J("generated.json")))["generated"]) == gen:
+            break
+        run(T("elf_interface.py"), so, J("interface.json"), J("functions.json"), J("generated.json"))
 
 
 def translate(game):
@@ -274,7 +285,11 @@ USAGE = """usage: dur.bat COMANDO JOGO [ARQUIVO]
   all JOGO            análise + tradução ARM64->C++ + ligações (analyze, translate, glue)
   build JOGO          compila build/JOGO/GameAssembly.dll
   dados JOGO          monta run/JOGO com o player oficial e os dados convertidos
-  tudo JOGO ARQUIVO   todos os passos acima, em ordem
+  deps JOGO [--listar]
+                      detecta no pacote o que o jogo usa além do IL2CPP (MMKV, xLua, WebView,
+                      Firebase, Wwise...) e compila/instala o lado Windows em run/JOGO;
+                      --listar só detecta -> jogos/JOGO/dependencias.json (depois de `dados`)
+  tudo JOGO ARQUIVO   todos os passos acima, em ordem, e `jvm` se uma dependência precisar
   java JOGO           levantamento do Java Android que o C# do jogo chama (java_survey.md),
                       classificado contra o dex do APK original (depois de `all`)
   jvm JOGO            camada de compatibilidade Android: runtime Java 21 próprio do jogo +
@@ -420,6 +435,12 @@ def main():
         dur_setup.dados(game)
     if cmd == "verificar":
         dur_setup.verificar(game)
+    if cmd in ("deps", "tudo"):
+        import native_deps
+        found = native_deps.main(game, "--listar" in sys.argv[3:])
+        # a dependency in the game's Java code (MMKV...) needs the Android host
+        if cmd == "tudo" and native_deps.needs_jvm(game, found):
+            run(os.path.join(HERE, "java_runtime.py"), game)
     if cmd == "java":
         run(os.path.join(HERE, "java_survey.py"), os.path.join(ROOT, "jogos", game))
     if cmd == "jvm":

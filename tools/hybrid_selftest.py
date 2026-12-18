@@ -26,7 +26,10 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-CLANG_CL = os.environ.get("UNITYRECOMP_CLANG_CL", r"C:\msys64\ucrt64\bin\clang-cl.exe")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import toolchain  # noqa: E402
+
+CLANG_CL = toolchain.clang_cl()
 BASE = os.path.join(ROOT, "build", "tradutor_teste")
 OUT = os.path.join(ROOT, "build", "hibrido")
 UNICORN = os.path.join(ROOT, "recomp", "thirdparty", "unicorn", "lib", "unicorn.dll")

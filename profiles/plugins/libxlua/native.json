@@ -1,0 +1,17 @@
+{
+  "library": "lib/arm64-v8a/libxlua.so",
+  "dll": "xlua.dll",
+  "host_dll": "build/plugins/xlua/Release/xlua.dll",
+  "host_name": "xlua_host.dll",
+  "headers": [
+    "ext/xlua/build/luajit-2.1.0b3/src/lua.h",
+    "ext/xlua/build/luajit-2.1.0b3/src/lauxlib.h",
+    "ext/xlua/build/luajit-2.1.0b3/src/lualib.h",
+    "ext/xlua/build/luajit-2.1.0b3/src/luajit.h"
+  ],
+  "include": [
+    "ext/xlua/build/luajit-2.1.0b3/src"
+  ],
+  "profile": "lua",
+  "roots": "pinvoke"
+}

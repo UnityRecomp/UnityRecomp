@@ -1,7 +1,7 @@
 @echo off
 rem Puts the MSVC x64 toolchain, the CMake/Ninja bundled with VS Build Tools,
 rem Python and Git on PATH for the calling script. Nothing is installed here.
-if defined ANDROIDRECOMP_VSENV_DONE exit /b 0
+if defined UNITYRECOMP_VSENV_DONE exit /b 0
 set "VSROOT="
 rem pushd first: "%ProgramFiles(x86)%" contains parentheses, which end a
 rem for /f command block early if they appear inside it.
@@ -25,5 +25,8 @@ rem only works in manifest mode and has no SDL2/zlib installed. The project's
 rem own vcpkg (setup.bat) wins: ANDROIDRECOMP_VCPKG if given, else %USERPROFILE%\vcpkg.
 if not defined ANDROIDRECOMP_VCPKG set "ANDROIDRECOMP_VCPKG=%USERPROFILE%\vcpkg"
 if exist "%ANDROIDRECOMP_VCPKG%\vcpkg.exe" set "VCPKG_ROOT=%ANDROIDRECOMP_VCPKG%"
-set "ANDROIDRECOMP_VSENV_DONE=1"
+if defined UNITYRECOMP_MSYS2_BIN set "PATH=%UNITYRECOMP_MSYS2_BIN%;%PATH%"
+rem setup.bat's environment (requirements.txt) wins over a Python of the system
+if exist "%~dp0..\.venv\Scripts\python.exe" set "PATH=%~dp0..\.venv\Scripts;%PATH%"
+set "UNITYRECOMP_VSENV_DONE=1"
 exit /b 0

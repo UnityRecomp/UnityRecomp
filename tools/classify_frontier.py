@@ -17,9 +17,14 @@ Classes:
 The generated part of .text is [start of .text, end of the last generated
 function in .text]: the linker lays the IL2CPP output objects out before the
 libil2cpp runtime objects (checked: no generated function after it, no named
-runtime function inside it apart from out-of-line comdat copies).
+runtime function inside it apart from out-of-line comdat copies). It never
+extends past the first internal call implementation or exported il2cpp_* function:
+those are the runtime whatever the generated set says, so nothing after them is promoted.
 
-usage: python -I classify_frontier.py GAME [--apply]
+`dur.bat analyze` runs this with --apply and recomputes the frontier until nothing
+is left to promote.
+
+usage: python -I classify_frontier.py GAME [--apply [--no-backup]]
   --apply  adds generated_helper/native_plugin to generated.json (backup first)
 """
 import argparse
@@ -48,6 +53,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("game")
     ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--no-backup", action="store_true")
     args = ap.parse_args()
     G = os.path.join(ROOT, "jogos", args.game)
     J = lambda n: os.path.join(G, n)  # noqa: E731
@@ -58,14 +64,22 @@ def main():
     funcs = {f["addr"]: f for f in load("functions.json")["functions"]}
     gdoc = load("generated.json")
     gen = set(gdoc["generated"])
-    names = {int(k, 16): v["name"] for k, v in load("runtime_names.json").items()}
+    named = load("runtime_names.json")
+    names = {int(k, 16): v["name"] for k, v in named.items()}
     frontier = load("frontier.json")["frontier"]
     methods = {m["addr"]: m["name"] for m in load("methods.json") if m["addr"]}
     S = img.sections
     text0, text1 = S[".text"]
-    gen_text_end = max(a + funcs[a]["size"] for a in gen if a in funcs and funcs[a]["sec"] == ".text")
-    plt0, _ = S[".plt"]
+    gen_text_end = max((a + funcs[a]["size"] for a in gen if a in funcs and funcs[a]["sec"] == ".text"),
+                       default=text0)
     dynsym = img.elf.get_section_by_name(".dynsym")
+    # tiny bodies are skipped: the linker folds them with identical generated ones
+    runtime = [int(k, 16) for k, v in named.items()
+               if v.get("why") == "icall" and funcs.get(int(k, 16), {}).get("size", 0) >= 32]
+    runtime += [s["st_value"] for s in dynsym.iter_symbols() if s.name.startswith("il2cpp_") and s["st_value"]]
+    if runtime and min(runtime) < gen_text_end:
+        print("generated part of .text clipped at the runtime: 0x%x -> 0x%x" % (gen_text_end, max(text0, min(runtime))))
+        gen_text_end = max(text0, min(runtime))
     from elf_plt import plt_names
     plt = plt_names(img.elf)
     bindings = set()
@@ -151,8 +165,8 @@ def main():
     for r in rows:
         if r["class"] in ("review", "runtime_unnamed", "native_plugin"):
             print("  %-16s %s %s %s %s" % (r["class"], r["addr"], r.get("size"), r.get("why"), r.get("calls", "")))
-    named = collections.Counter(r["binding"] for r in rows if r["class"] == "runtime_named")
-    print("named runtime bindings:", dict(named))
+    by_binding = collections.Counter(r["binding"] for r in rows if r["class"] == "runtime_named")
+    print("named runtime bindings:", dict(by_binding))
     print("report:", out)
     promote = {int(r["addr"], 16): r["class"] for r in rows if r["class"] in ("generated_helper", "native_plugin")}
     if not args.apply:
@@ -161,17 +175,19 @@ def main():
     if not promote:
         print("nothing to promote")
         return 0
-    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    bak = J("generated.json") + ".bak_classify_" + stamp
-    shutil.copy2(J("generated.json"), bak)
-    print("backup:", bak)
+    if not args.no_backup:
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        bak = J("generated.json") + ".bak_classify_" + stamp
+        shutil.copy2(J("generated.json"), bak)
+        print("backup:", bak)
     gdoc["generated"] = sorted(gen | set(promote))
     gdoc.setdefault("outside_section", {}).update({str(a): c for a, c in promote.items()})
     tmp = J("generated.json") + ".tmp"
     json.dump(gdoc, open(tmp, "w"))
     os.replace(tmp, J("generated.json"))
     print("promoted %d functions to the generated set:" % len(promote), dict(collections.Counter(promote.values())))
-    print("next: elf_interface.py + runtime_frontier.py (tools/refrontier.py), then dur.bat translate")
+    if not args.no_backup:
+        print("next: elf_interface.py + runtime_frontier.py (tools/refrontier.py), then dur.bat translate")
     return 0
 
 

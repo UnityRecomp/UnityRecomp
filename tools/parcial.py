@@ -47,8 +47,10 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 PY = [sys.executable, "-I"]
-CLANG_CL = r"C:\msys64\ucrt64\bin\clang-cl.exe"
 sys.path.insert(0, HERE)
+import toolchain  # noqa: E402
+
+CLANG_CL = toolchain.clang_cl()
 
 # libraries whose purpose is protection / integrity: inventoried only
 PROTECTION = {"libGGP.so": "anti-cheat/anti-tamper (empacotada, autodecifrável)",

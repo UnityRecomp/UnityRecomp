@@ -1,4 +1,6 @@
-# UNO variant
+# UNO variant (deprecated)
+
+> The main pipeline covers everything in this directory since v0.3.1. Build UNO from the repository root like any other game: `setup.bat`, then `dur.bat tudo UNO "C:\path\UNO.xapk"`. This copy stays only until a game built with the unified pipeline has been tested. `setup.bat uno` was removed, so use the v0.3.0 release if you need to set up this variant.
 
 This directory is the isolated UNO pipeline from the original development tree. It carries its own translator, runtime, JNI host, build scripts and native plugin pipeline. Paths in this guide are relative to `variants/uno` unless stated otherwise.
 

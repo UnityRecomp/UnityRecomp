@@ -262,6 +262,13 @@ namespace recomp
         std::wstring HostPathOf(const char* path)
         {
             std::string p = HostPath(path);
+            // The game hands the library Windows paths (Application.persistentDataPath
+            // "C:/Users/..."), which POSIX path code splits into components: the first
+            // one, a bare drive "C:", is that path's root, not Windows' drive-relative
+            // "current directory of C:". Walking such a path (stat/mkdir of each
+            // prefix, as filesystem::create_directories does) needs it as the root.
+            if (p.size() == 2 && p[1] == ':' && isalpha(static_cast<unsigned char>(p[0])))
+                p += '/';
             if (p.empty() || p[0] != '/')
                 return Wide(p.c_str());
             const char* data = getenv("ANDROID_DATA");
@@ -354,6 +361,14 @@ namespace recomp
         char* Fgets(char* s, int32_t n, FILE* f) { FILE* h = HostFile(f); return h ? fgets(s, n, h) : nullptr; }
 
         // ---- files ----------------------------------------------------------------
+        // the first failures of path calls, for diagnostics
+        void LogPathFailure(const char* call, const char* path)
+        {
+            static std::atomic<int> logged{0};
+            if (logged.fetch_add(1) < 64)
+                NativeLog("%s(\"%s\") failed: errno %d", call, path ? path : "(null)", int(t_errno));
+        }
+
         // struct stat of arm64 Linux / bionic (128 bytes)
         struct GuestStat
         {
@@ -383,6 +398,8 @@ namespace recomp
             if (_wstat64(host.c_str(), &s) != 0)
             {
                 SetErrnoFromCrt();
+                if (t_errno != 2)  // ENOENT is the ordinary "does it exist" answer
+                    LogPathFailure("stat", path);
                 return -1;
             }
             memset(st, 0, sizeof *st);
@@ -406,6 +423,7 @@ namespace recomp
             if (_wmkdir(HostPathOf(path).c_str()) != 0)
             {
                 SetErrnoFromCrt();
+                LogPathFailure("mkdir", path);
                 return -1;
             }
             return 0;

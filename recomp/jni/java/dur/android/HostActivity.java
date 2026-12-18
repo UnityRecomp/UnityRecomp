@@ -45,7 +45,21 @@ public class HostActivity extends Activity {
         return new HostActivity();
     }
 
+    /** The game's launcher Activity: attached with a task record of its own. */
     static void attach(Activity a, Context base, Application application) throws ReflectiveOperationException {
+        attach(a, base, application, null, null);
+    }
+
+    /**
+     * Activity.attach for an Activity the host runs: base context, Application, component,
+     * ActivityInfo and theme, window and token. component: what the Intent resolved to (an
+     * activity-alias keeps its own name), or null for the class itself; token: the task
+     * record's (HostActivityTask), or null to create the launcher's.
+     */
+    static void attach(Activity a, Context base, Application application, android.content.ComponentName as,
+                       android.os.IBinder taskToken) throws ReflectiveOperationException {
+        if (as == null)
+            as = new android.content.ComponentName(base.getPackageName(), a.getClass().getName());
         Method attachBase = ContextWrapper.class.getDeclaredMethod("attachBaseContext", Context.class);
         attachBase.setAccessible(true);
         attachBase.invoke(a, base);
@@ -54,16 +68,20 @@ public class HostActivity extends Activity {
         app.set(a, application);
         // Activity.attach stores the ActivityInfo of the component (initWindowDecorActionBar,
         // setContentView/addContentView, getRequestedOrientation... read it)
-        android.content.pm.ActivityInfo info = activityInfo(a, base);
+        android.content.pm.ActivityInfo info = activityInfo(as, base);
         Field activityInfo = Activity.class.getDeclaredField("mActivityInfo");
         activityInfo.setAccessible(true);
         activityInfo.set(a, info);
         // Activity.attach: mComponent (getComponentName, getLocalClassName...)
         Field component = Activity.class.getDeclaredField("mComponent");
         component.setAccessible(true);
-        component.set(a, new android.content.ComponentName(base.getPackageName(), a.getClass().getName()));
+        component.set(a, as);
         Field manager = Activity.class.getDeclaredField("mWindowManager");
         manager.setAccessible(true);
+        Field token = Activity.class.getDeclaredField("mToken");
+        token.setAccessible(true);
+        if (taskToken != null)
+            token.set(a, taskToken);
         if (!NativeRuntime.ready) {
             // no Android window: Unity renders through the Windows player
             manager.set(a, base.getSystemService(Context.WINDOW_SERVICE));
@@ -71,9 +89,7 @@ public class HostActivity extends Activity {
             return;
         }
         // a framework window supplies the layout inflater used by fragments and dialogs (UNO)
-        Field token = Activity.class.getDeclaredField("mToken");
-        token.setAccessible(true);
-        android.os.IBinder hostToken = HostActivityTask.attach();
+        android.os.IBinder hostToken = taskToken != null ? taskToken : HostActivityTask.attach();
         token.set(a, hostToken);
         Field window = Activity.class.getDeclaredField("mWindow");
         window.setAccessible(true);
@@ -87,16 +103,15 @@ public class HostActivity extends Activity {
     }
 
     /** The manifest's ActivityInfo for the component (PackageManager), or a bare one for HostActivity. */
-    private static android.content.pm.ActivityInfo activityInfo(Activity a, Context base) {
+    private static android.content.pm.ActivityInfo activityInfo(android.content.ComponentName component, Context base) {
         try {
             // without the manifest (java/app.json) there is no declared ActivityInfo
             if (base instanceof HostContext host && !host.hasManifest())
-                throw new android.content.pm.PackageManager.NameNotFoundException(a.getClass().getName());
-            return base.getPackageManager().getActivityInfo(
-                    new android.content.ComponentName(base.getPackageName(), a.getClass().getName()), 0);
+                throw new android.content.pm.PackageManager.NameNotFoundException(component.getClassName());
+            return base.getPackageManager().getActivityInfo(component, 0);
         } catch (android.content.pm.PackageManager.NameNotFoundException e) {
             android.content.pm.ActivityInfo info = new android.content.pm.ActivityInfo();
-            info.name = a.getClass().getName();
+            info.name = component.getClassName();
             info.packageName = base.getPackageName();
             if (base instanceof HostContext host && !host.hasManifest()) {
                 // no manifest: an application without declared attributes (theme 0)

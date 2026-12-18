@@ -301,9 +301,10 @@ struct HostCall<R (*)(A...)>
 
     # exports
     w("""
-[[noreturn]] static void Uncaught(const char* where)
+[[noreturn]] static void Uncaught(const char* where, const GuestException& e)
 {
-    NativeFatal("%s: a C++ exception of the library left the exported function (std::terminate on Android)", where);
+    NativeFatal("%s: a C++ exception of the library left the exported function (std::terminate on Android): %s",
+                where, GuestExceptionDescription(e).c_str());
 }
 """)
     def_lines = ["LIBRARY %s" % os.path.splitext(a.dll)[0], "EXPORTS"]
@@ -316,7 +317,7 @@ struct HostCall<R (*)(A...)>
               '    c.x[0] = reinterpret_cast<uint64_t>(vm);\n'
               '    c.x[1] = reinterpret_cast<uint64_t>(reserved);\n'
               '    try\n    {\n        EnterGuest(f_%x, c);\n    }\n'
-              '    catch (const GuestException&)\n    {\n        Uncaught("JNI_OnLoad");\n    }\n'
+              '    catch (const GuestException& e)\n    {\n        Uncaught("JNI_OnLoad", e);\n    }\n'
               '    return static_cast<int32_t>(c.x[0]);\n}\n' % addr)
             def_lines.append("    JNI_OnLoad=X_JNI_OnLoad")
             continue
@@ -329,7 +330,7 @@ struct HostCall<R (*)(A...)>
                  '    NativeTraceCall("%s", %d, args_, c.x[0], %s);\n' % (name, len(ints), "true" if s["ret"] == "i" else "false"))
         w('extern "C" %s X_%s(%s)\n{\n    NativeModuleEnsure(kModule);\n'
           "    Ctx c{};\n    %s\n    try\n    {\n        EnterGuest(f_%x, c);\n    }\n"
-          '    catch (const GuestException&)\n    {\n        Uncaught("%s");\n    }\n%s   %s\n}\n'
+          '    catch (const GuestException& e)\n    {\n        Uncaught("%s", e);\n    }\n%s   %s\n}\n'
           % (ret, name, params, sets, addr, name, trace, out or " return;"))
         def_lines.append("    %s=X_%s" % (name, name))
     own = set(an["exports_roots"])

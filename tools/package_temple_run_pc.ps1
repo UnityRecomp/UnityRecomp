@@ -44,7 +44,7 @@ $Destination = [IO.Path]::GetFullPath($Destination)
 $staging = "$Destination.prepare-$(Get-Date -Format yyyyMMdd_HHmmss)"
 New-Item -ItemType Directory -Path $staging | Out-Null
 
-robocopy $source $staging /E /XJ /R:1 /W:1 /NFL /NDL /NJH /NP /XD test_runs /XF '*.bak*' '*.pausado' 'test_*.png' 'shot.png' 'Player.log' 'unityrecomp_recomp.log' 'unityrecomp_stderr.log'
+robocopy $source $staging /E /XJ /R:1 /W:1 /NFL /NDL /NJH /NP /XD test_runs /XF '*.bak*' '*.pausado' 'test_*.png' 'shot.png' 'Player.log' 'unityrecomp.log' 'unityrecomp_stderr.log'
 if ($LASTEXITCODE -ge 8) { throw "Robocopy failed: $LASTEXITCODE" }
 Copy-Item -LiteralPath "$build/GameAssembly.dll","$build/GameAssembly.pdb","$build/TempleRun-PC.exe" -Destination $staging -Force
 Copy-Item -LiteralPath "$root/jogos/TempleRun/PCSettings.json" -Destination $staging

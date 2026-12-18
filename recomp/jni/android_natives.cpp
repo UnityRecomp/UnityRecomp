@@ -167,6 +167,33 @@ namespace dur::jni::android
                 t != "dur-host" && t != "AndroidFramework" && t != "ServiceManager" && t != "Typeface")
                 return jint(m.size());
             Log("android %c/%s: %s", prio >= 0 && prio < 8 ? kPrio[prio] : '?', t.c_str(), m.c_str());
+            // Diagnostics: dur.log.stack_tags=TagA,TagB adds the Java stack of the
+            // logging call for those tags (which code, on which thread, logged it).
+            std::string stackTags;
+            if (Lookup("dur.log.stack_tags", stackTags) && ("," + stackTags + ",").find("," + t + ",") != std::string::npos)
+            {
+                jclass throwable = e->FindClass("java/lang/Throwable");
+                jobject here = e->NewObject(throwable, e->GetMethodID(throwable, "<init>", "()V"));
+                auto frames = static_cast<jobjectArray>(
+                    e->CallObjectMethod(here, e->GetMethodID(throwable, "getStackTrace", "()[Ljava/lang/StackTraceElement;")));
+                jclass element = e->FindClass("java/lang/StackTraceElement");
+                jmethodID toString = e->GetMethodID(element, "toString", "()Ljava/lang/String;");
+                jsize n = frames ? e->GetArrayLength(frames) : 0;
+                for (jsize i = 0; i < n && i < 40; i++)
+                {
+                    jobject frame = e->GetObjectArrayElement(frames, i);
+                    auto text = static_cast<jstring>(e->CallObjectMethod(frame, toString));
+                    Log("android stack %s:   at %s", t.c_str(), Str(e, text).c_str());
+                    e->DeleteLocalRef(text);
+                    e->DeleteLocalRef(frame);
+                }
+                if (e->ExceptionCheck())
+                    e->ExceptionClear();
+                e->DeleteLocalRef(frames);
+                e->DeleteLocalRef(here);
+                e->DeleteLocalRef(element);
+                e->DeleteLocalRef(throwable);
+            }
             return jint(m.size());
         }
         jboolean JNICALL LogIsLoggable(JNIEnv* e, jclass, jstring tag, jint level)

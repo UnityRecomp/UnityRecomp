@@ -1510,6 +1510,27 @@ public final class AssetManagerNatives {
     // throw new IllegalArgumentException(error_msg.c_str());
   }
 
+  // static void NativeThemeRebase(JNIEnv* env, jclass /*clazz*/, jlong ptr, jlong theme_ptr,
+  //                               jintArray style_ids, jbooleanArray force, jint style_count) {
+  // Theme::Rebase: the theme's entries are dropped, it belongs to the AssetManager given
+  // (AssetManager.rebaseTheme moves it there) and the styles are applied again in order.
+  public static void nativeThemeRebase(
+      long ptr, long theme_ptr, int[] style_ids, boolean[] force, int style_count) {
+    CppAssetManager2 assetmanager = AssetManagerFromLong(ptr);
+    Theme theme = Registries.NATIVE_THEME9_REGISTRY.getNativeObject(theme_ptr);
+    if (theme.GetAssetManager() != assetmanager) {
+      // CppAssetManager2.Theme keeps its AssetManager final: the native object behind
+      // theme_ptr becomes a new, empty theme of that AssetManager
+      theme = assetmanager.NewTheme();
+      Registries.NATIVE_THEME9_REGISTRY.update(theme_ptr, theme);
+    } else {
+      theme.Clear();
+    }
+    for (int i = 0; i < style_count; i++) {
+      theme.ApplyStyle(style_ids[i], force[i]);
+    }
+  }
+
   // static void NativeThemeCopy(JNIEnv* env, jclass /*clazz*/, jlong dst_theme_ptr,
   //                             jlong src_theme_ptr) {
   public static void nativeThemeCopy(long dst_theme_ptr, long src_theme_ptr) {

@@ -68,11 +68,11 @@ public final class AndroidHostProbe {
 
     private static boolean activityLifecycle(String finishAt, String expected) throws Exception {
         var launcher = Class.forName("dur.android.HostActivityLauncher");
-        var launch = launcher.getDeclaredMethod("start", Activity.class, Intent.class, String.class, int.class);
+        var launch = launcher.getDeclaredMethod("start", Activity.class, String.class, Intent.class, String.class, int.class);
         launch.setAccessible(true);
         FinishingActivity.events.clear();
         FinishingActivity.destroyed = new CountDownLatch(1);
-        launch.invoke(null, null, new Intent().putExtra(finishAt, true),
+        launch.invoke(null, null, null, new Intent().putExtra(finishAt, true),
                 FinishingActivity.class.getName(), -1);
         return FinishingActivity.destroyed.await(5, TimeUnit.SECONDS) &&
                 expected.equals(String.join(",", FinishingActivity.events));
@@ -147,9 +147,12 @@ public final class AndroidHostProbe {
         check(serviceManager.isDeclared("window") && services.contains("window")
                 && serviceManager.checkService("window") != null,
                 "ServiceManager lists and resolves its lazy window service");
-        check(serviceManager.isDeclared("notification") && !services.contains("notification")
-                && serviceManager.checkService("notification") == null,
-                "notification remains unavailable during startup without an ActivityThread");
+        // as on a device: always there, also before the process has an ActivityThread
+        for (String name : new String[] { "notification", "input", "content", "package" })
+            check(serviceManager.isDeclared(name) && services.contains(name) && serviceManager.checkService(name) != null,
+                    "ServiceManager lists and resolves its lazy " + name + " service");
+        var notifications = android.app.INotificationManager.Stub.asInterface(serviceManager.checkService("notification"));
+        check(!notifications.areNotificationsEnabled("dur.test.app"), "notifications are reported as disabled (nothing shows them)");
         report.append("  observed Binder services: activity=")
                 .append(ServiceManager.checkService("activity") != null)
                 .append(", display=").append(ServiceManager.checkService("display") != null).append('\n');

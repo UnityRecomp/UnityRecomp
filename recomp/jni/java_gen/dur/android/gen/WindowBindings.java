@@ -14,15 +14,32 @@ public final class WindowBindings implements Opcodes {
     private static final String WEBVIEW = "android/webkit/WebViewFactory";
     private static final String RIPPLE = "android/graphics/drawable/RippleDrawable";
     private static final String DISPLAY = "android/view/Display";
+    private static final String DECOR = "com/android/internal/policy/DecorView";
     private static final String HOST = "android/view/DurSoftwareDialog";
     private static final String VIEW_CLASS = "android/view/View";
     private static final String VIEW = "Landroid/view/View;";
     private static final String PARAMS = "Landroid/view/ViewGroup$LayoutParams;";
     private static final String CONTEXT = "Landroid/content/Context;";
 
+    /** Runs `host` first when the Activity has no ActivityThread (this.mMainThread == null). */
+    private static MethodVisitor withoutActivityThread(MethodVisitor dest, java.util.function.Consumer<MethodVisitor> host) {
+        return new MethodVisitor(ASM9, dest) {
+            @Override public void visitCode() {
+                super.visitCode();
+                var android = new Label();
+                super.visitVarInsn(ALOAD, 0);
+                super.visitFieldInsn(GETFIELD, ACTIVITY, "mMainThread", "Landroid/app/ActivityThread;");
+                super.visitJumpInsn(IFNONNULL, android);
+                host.accept(mv);
+                super.visitLabel(android);
+                super.visitFrame(F_SAME, 0, null, 0, null);
+            }
+        };
+    }
+
     public static void main(String[] args) throws Exception {
         try (var framework = new ZipFile(args[0])) {
-            for (String owner : new String[] { MANAGER, DISPLAY, COMPAT, CHOREOGRAPHER, CHOREOGRAPHER + "$FrameHandler", RIPPLE, RIPPLE + "$RippleState", VIEW_CLASS, WEBVIEW, ACTIVITY }) {
+            for (String owner : new String[] { MANAGER, DISPLAY, COMPAT, CHOREOGRAPHER, CHOREOGRAPHER + "$FrameHandler", RIPPLE, RIPPLE + "$RippleState", VIEW_CLASS, WEBVIEW, ACTIVITY, DECOR }) {
                 String entry = owner + ".class";
                 try (var input = framework.getInputStream(framework.getEntry(entry))) {
                     ClassReader reader = new ClassReader(input);
@@ -32,24 +49,54 @@ public final class WindowBindings implements Opcodes {
                                 String signature, String[] exceptions) {
                             MethodVisitor dest = super.visitMethod(access, name, desc, signature, exceptions);
                             if (owner.equals(ACTIVITY)) {
-                                if (!name.equals("startActivityForResult") ||
-                                        !desc.equals("(Landroid/content/Intent;ILandroid/os/Bundle;)V")) return dest;
+                                // An Activity the host runs has no ActivityThread (mMainThread):
+                                // what it would ask the system server goes to the host instead.
+                                String launch = "(Landroid/app/Activity;Ljava/lang/String;Landroid/content/Intent;ILandroid/os/Bundle;)V";
+                                if (name.equals("startActivityForResult")
+                                        && desc.equals("(Landroid/content/Intent;ILandroid/os/Bundle;)V"))
+                                    return withoutActivityThread(dest, mv -> {
+                                        mv.visitVarInsn(ALOAD, 0);
+                                        mv.visitInsn(ACONST_NULL);
+                                        mv.visitVarInsn(ALOAD, 1);
+                                        mv.visitVarInsn(ILOAD, 2);
+                                        mv.visitVarInsn(ALOAD, 3);
+                                        mv.visitMethodInsn(INVOKESTATIC, "dur/android/HostIntents", "launch", launch, false);
+                                        mv.visitInsn(RETURN);
+                                    });
+                                if (name.equals("startActivityForResult")
+                                        && desc.equals("(Ljava/lang/String;Landroid/content/Intent;ILandroid/os/Bundle;)V"))
+                                    return withoutActivityThread(dest, mv -> {  // from a Fragment (who)
+                                        mv.visitVarInsn(ALOAD, 0);
+                                        mv.visitVarInsn(ALOAD, 1);
+                                        mv.visitVarInsn(ALOAD, 2);
+                                        mv.visitVarInsn(ILOAD, 3);
+                                        mv.visitVarInsn(ALOAD, 4);
+                                        mv.visitMethodInsn(INVOKESTATIC, "dur/android/HostIntents", "launch", launch, false);
+                                        mv.visitInsn(RETURN);
+                                    });
+                                if (name.equals("getActivityOptions") && desc.equals("()Landroid/app/ActivityOptions;"))
+                                    return withoutActivityThread(dest, mv -> {  // the host starts without options
+                                        mv.visitInsn(ACONST_NULL);
+                                        mv.visitInsn(ARETURN);
+                                    });
+                                if (name.equals("overridePendingTransition") && desc.equals("(III)V"))
+                                    return withoutActivityThread(dest, mv -> mv.visitInsn(RETURN));  // Windows windows: no task transition
+                                return dest;
+                            }
+                            if (owner.equals(DECOR)) {
+                                // The legacy navigation bar background (onLayout, updateColorViews...) asks
+                                // the window's ViewRootImpl to redraw its root RenderNode; a window the
+                                // host draws has none.
                                 return new MethodVisitor(ASM9, dest) {
-                                    @Override public void visitCode() {
-                                        super.visitCode();
-                                        var android = new Label();
-                                        super.visitVarInsn(ALOAD, 0);
-                                        super.visitFieldInsn(GETFIELD, ACTIVITY, "mMainThread", "Landroid/app/ActivityThread;");
-                                        super.visitJumpInsn(IFNONNULL, android);
-                                        super.visitVarInsn(ALOAD, 0);
-                                        super.visitVarInsn(ALOAD, 1);
-                                        super.visitVarInsn(ILOAD, 2);
-                                        super.visitVarInsn(ALOAD, 3);
-                                        super.visitMethodInsn(INVOKESTATIC, "dur/android/HostIntents", "launch",
-                                                "(Landroid/app/Activity;Landroid/content/Intent;ILandroid/os/Bundle;)V", false);
-                                        super.visitInsn(RETURN);
-                                        super.visitLabel(android);
-                                        super.visitFrame(F_SAME, 0, null, 0, null);
+                                    @Override public void visitMethodInsn(int opcode, String target, String method,
+                                            String descriptor, boolean itf) {
+                                        if (target.equals("android/view/ViewRootImpl")
+                                                && method.equals("requestInvalidateRootRenderNode") && descriptor.equals("()V")) {
+                                            super.visitMethodInsn(INVOKESTATIC, HOST, method,
+                                                    "(Landroid/view/ViewRootImpl;)V", false);
+                                        } else {
+                                            super.visitMethodInsn(opcode, target, method, descriptor, itf);
+                                        }
                                     }
                                 };
                             }

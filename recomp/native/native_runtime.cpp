@@ -574,6 +574,38 @@ namespace recomp
         return cleanup ? 0 : -1;
     }
 
+    std::string GuestExceptionDescription(const GuestException& e)
+    {
+        const GuestExceptionRecord& r = *e.record;
+        std::string out = TypeName(r.type);
+        // std:: types (St..., NSt...) of the guest's C++ library derive from
+        // std::exception, and so do the libraries' own *_error / *exception
+        // classes (ghc::filesystem::filesystem_error): what() is the third
+        // vtable slot (Itanium ABI)
+        bool standard = out.rfind("St", 0) == 0 || out.rfind("NSt", 0) == 0 ||
+                        out.find("error") != std::string::npos || out.find("exception") != std::string::npos;
+        if (r.object && standard)
+        {
+            uint64_t what = Load<uint64_t>(Load<uint64_t>(r.object) + 16);
+            uint64_t guest = what - g_imageBase;
+            if (Function f = guest < g_imageSize ? FindFunction(guest) : nullptr)
+            {
+                Ctx c{};
+                c.x[0] = r.object;
+                try
+                {
+                    EnterGuest(f, c);
+                    if (const char* text = reinterpret_cast<const char*>(c.x[0]))
+                        out += std::string(": ") + text;
+                }
+                catch (const GuestException&)
+                {
+                }
+            }
+        }
+        return out;
+    }
+
     void LandingGuest(Ctx& c, const GuestException& e, int selector)
     {
         c.x[0] = reinterpret_cast<uint64_t>(e.record);

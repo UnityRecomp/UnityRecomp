@@ -22,12 +22,13 @@ import java.net.URI;
 public final class HostIntents {
     private HostIntents() {}
 
-    public static void launch(Activity caller, Intent intent, int requestCode, Bundle options) {
+    /** who: the Fragment (mWho) of the caller that asked for the result, or null. */
+    public static void launch(Activity caller, String who, Intent intent, int requestCode, Bundle options) {
         if (intent == null)
             throw new NullPointerException("intent");
         String own = ownActivity(caller, intent);
         if (own != null) {
-            HostActivityLauncher.start(caller, intent, own, requestCode);
+            HostActivityLauncher.start(caller, who, intent, own, requestCode);
             return;
         }
         launchExternal(intent, requestCode);
@@ -39,6 +40,12 @@ public final class HostIntents {
             return null;
         android.content.ComponentName component = intent.getComponent();
         if (component != null && !caller.getPackageName().equals(component.getPackageName()))
+            return null;
+        // a web address without a target opens in the browser (Android 12+: only verified
+        // app links go to an app, and no domain is verified on this host)
+        String scheme = intent.getScheme();
+        if (component == null && intent.getPackage() == null
+                && ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)))
             return null;
         java.util.List<ResolveInfo> found = caller.getPackageManager().queryIntentActivities(intent,
                 component != null ? 0 : PackageManager.MATCH_DEFAULT_ONLY);

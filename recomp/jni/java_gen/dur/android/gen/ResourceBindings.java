@@ -23,7 +23,8 @@ public final class ResourceBindings {
         Path classes = Path.of(args[1]);
         try (ZipFile framework = new ZipFile(args[0])) {
             for (String owner : new String[]{"android/content/res/ApkAssets", "android/content/res/AssetManager",
-                    "android/content/res/StringBlock", "android/content/res/XmlBlock", "android/view/MotionEvent", "android/view/VelocityTracker", "android/view/KeyEvent"}) {
+                    "android/content/res/StringBlock", "android/content/res/XmlBlock", "android/view/MotionEvent", "android/view/VelocityTracker", "android/view/KeyEvent",
+                    "android/view/KeyCharacterMap"}) {
                 String backend = "dur/android/natives/" + owner + "Natives";
                 Set<Method> methods = new HashSet<>();
                 new ClassReader(Files.readAllBytes(classes.resolve(backend + ".class"))).accept(new ClassVisitor(Opcodes.ASM9) {

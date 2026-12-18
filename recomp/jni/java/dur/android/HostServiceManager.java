@@ -1,6 +1,5 @@
 package dur.android;
 
-import android.app.ActivityThread;
 import android.os.IBinder;
 import android.os.IServiceManager;
 import android.util.Log;
@@ -18,7 +17,9 @@ import java.util.concurrent.ConcurrentHashMap;
  * Services registered with addService are kept and returned.
  */
 public final class HostServiceManager extends dur.android.gen.DurServiceManagerBase {
-    private static final Set<String> CONTEXT_SERVICES = Set.of("mount", "storagestats", "package");
+    private static final Set<String> HOST_SERVICES = Set.of("window", "content");
+    /** Created once the app context exists. */
+    private static final Set<String> CONTEXT_SERVICES = Set.of("mount", "storagestats", "package", "notification", "input");
     private static volatile HostServiceManager instance;
     private record Service(IBinder binder, int dumpPriority) {}
     private final Map<String, Service> services = new ConcurrentHashMap<>();
@@ -39,6 +40,8 @@ public final class HostServiceManager extends dur.android.gen.DurServiceManagerB
     private IBinder create(String name) {
         if ("window".equals(name))
             return new HostWindowService();
+        if ("content".equals(name))
+            return new HostContentService();
         HostContext context = HostRuntime.context;
         if (context == null)
             return null;
@@ -48,9 +51,11 @@ public final class HostServiceManager extends dur.android.gen.DurServiceManagerB
             case "storagestats":
                 return new HostStorageStatsManager(context);
             case "notification":
-                return ActivityThread.currentActivityThread() == null ? null : new HostNotificationManager(context);
+                return new HostNotificationManager(context);
             case "package":
                 return new HostIPackageManager(context);
+            case "input":
+                return new HostInputManager(context);
             default:
                 return null;
         }
@@ -90,20 +95,16 @@ public final class HostServiceManager extends dur.android.gen.DurServiceManagerB
     }
 
     @Override public boolean isDeclared(String name) {
-        return name != null && (services.containsKey(name) || "window".equals(name)
-                || "notification".equals(name) || CONTEXT_SERVICES.contains(name));
+        return name != null && (services.containsKey(name) || HOST_SERVICES.contains(name) || CONTEXT_SERVICES.contains(name));
     }
 
     @Override public String[] listServices(int dumpPriority) {
         // Lazy host services are available even if nobody has looked them up yet.
         var names = new HashSet<String>();
         if ((dumpPriority & IServiceManager.DUMP_FLAG_PRIORITY_DEFAULT) != 0) {
-            names.add("window");
-            if (HostRuntime.context != null) {
+            names.addAll(HOST_SERVICES);
+            if (HostRuntime.context != null)
                 names.addAll(CONTEXT_SERVICES);
-                if (ActivityThread.currentActivityThread() != null)
-                    names.add("notification");
-            }
         }
         services.forEach((name, service) -> {
             if ((service.dumpPriority() & dumpPriority) != 0) names.add(name);

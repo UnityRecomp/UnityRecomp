@@ -7,7 +7,7 @@
 Host RVAs go through build/GAME/GameAssembly.map (translated functions are named
 f_<guest address>), guest addresses through jogos/GAME/methods.json.
 
-usage: python tools/raise_stacks.py GAME [unityrecomp_recomp.log]   (default: run/GAME/unityrecomp_recomp.log)
+usage: python tools/raise_stacks.py GAME [unityrecomp.log]   (default: run/GAME/unityrecomp.log)
 """
 import bisect, json, os, re, sys
 
@@ -41,7 +41,7 @@ def nearest(keys, rows, a):
 
 def main():
     game = sys.argv[1]
-    log = sys.argv[2] if len(sys.argv) > 2 else os.path.join(ROOT, "run", game, "unityrecomp_recomp.log")
+    log = sys.argv[2] if len(sys.argv) > 2 else os.path.join(ROOT, "run", game, "unityrecomp.log")
     mk, mrows = load_map(os.path.join(ROOT, "build", game, "GameAssembly.map"))
     gk, grows = load_methods(os.path.join(ROOT, "jogos", game, "methods.json"))
 

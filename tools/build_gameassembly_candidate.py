@@ -12,6 +12,9 @@ changed (the flags are hashed into the object directory name).
 """
 import argparse, concurrent.futures as cf, glob, hashlib, os, subprocess, sys, time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import toolchain  # noqa: E402
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 RUNTIME = os.path.join(ROOT, "recomp", "runtime")
@@ -133,7 +136,7 @@ def main():
     ap.add_argument("--extra", action="append", default=[], help="additional glue .cpp files")
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) - 2))
     ap.add_argument("--recomp-jobs", type=int, default=0)
-    ap.add_argument("--clang-cl", default=r"C:\msys64\ucrt64\bin\clang-cl.exe")
+    ap.add_argument("--clang-cl", default=toolchain.clang_cl())
     a = ap.parse_args()
     L = os.path.abspath(a.unity_il2cpp)
     os.makedirs(a.out, exist_ok=True)

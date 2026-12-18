@@ -12,6 +12,9 @@ changed (the flags are hashed into the object directory name).
 """
 import argparse, concurrent.futures as cf, glob, hashlib, os, subprocess, sys, time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import toolchain  # noqa: E402
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 RUNTIME = os.path.join(ROOT, "recomp", "runtime")
@@ -173,7 +176,7 @@ def main():
     ap.add_argument("--extra", action="append", default=[], help="additional glue .cpp files")
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) - 2))
     ap.add_argument("--recomp-jobs", type=int, default=0)
-    ap.add_argument("--clang-cl", default=r"C:\msys64\ucrt64\bin\clang-cl.exe")
+    ap.add_argument("--clang-cl", default=toolchain.clang_cl())
     # runtime-only builds (dur.bat parcial): the metadata version the Unity sources
     # accept and the scripting profile, given instead of read from the game's files
     ap.add_argument("--metadata-version", type=int, help="metadata version of the runtime (default: the game's file)")
@@ -240,6 +243,8 @@ def main():
     JNI_DIR = os.path.join(ROOT, "recomp", "jni")
     jni_sources = []
     if jdk:
+        import native_deps
+        native_deps.webview2_sdk()  # WebView2.h for android_webview.cpp
         UNICORN = os.path.join(ROOT, "recomp", "thirdparty", "unicorn")
         glue_flags += [f"/I{jdk}/include", f"/I{jdk}/include/win32", f"/I{JNI_DIR}", "/DDUR_HAVE_JNI=1",
                        f"/I{UNICORN}/include"]

@@ -42,6 +42,8 @@ def main():
         print("== camada 3: pulada (rode dur.bat jvm JOGO uma vez para baixar o android-all)")
         sys.exit(1 if failed else 0)
     print("== camada 3: framework Android no host")
+    import native_deps
+    native_deps.webview2_sdk()  # WebView2.h for android_webview.cpp
     host_jar = os.path.join(out, "unityrecomp-android-host.jar")
     java_runtime.build_host_jar(jdk, android_all, host_jar)
     probe_classes = os.path.join(out, "probe_classes")

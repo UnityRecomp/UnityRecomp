@@ -165,6 +165,23 @@ def app_info(data):
         del stack[depth:]
         stack.append(tag)
         parent = stack[-2] if len(stack) > 1 else None
+        # <intent-filter> of a component, as PackageManager matches intents
+        # against it: actions, categories and <data> attributes
+        if tag == "intent-filter" and current_component is not None and len(stack) == 4:
+            current_component.setdefault("filters", []).append(
+                {"actions": [], "categories": [], "data": [], "priority": _v(attrs, "priority", 0)})
+            continue
+        if parent == "intent-filter" and current_component is not None and current_component.get("filters"):
+            f = current_component["filters"][-1]
+            if tag == "action":
+                f["actions"].append(_v(attrs, "name"))
+            elif tag == "category":
+                f["categories"].append(_v(attrs, "name"))
+            elif tag == "data":
+                f["data"].append({k: _v(attrs, k) for k in ("scheme", "host", "port", "path", "pathPrefix",
+                                                           "pathPattern", "mimeType") if k in attrs})
+        if len(stack) <= 3:  # manifest > application > component: a new element at this level
+            current_component = None
         if tag == "manifest":
             info["package"] = _v(attrs, "package")
             info["versionCode"] = _v(attrs, "versionCode", 0)
@@ -190,26 +207,16 @@ def app_info(data):
                 permission=_v(attrs, "permission"), readPermission=_v(attrs, "readPermission"),
                 writePermission=_v(attrs, "writePermission"),
                 grantUriPermissions=_v(attrs, "grantUriPermissions", False),
-                theme=_v(attrs, "theme", 0), filters=[],
+                # android:theme="@style/..." is a resource id; 0 = the application's theme
+                theme=attrs["theme"][1] if attrs.get("theme", ("", 0))[0] == "ref" else 0, filters=[],
                 # providers: the order and process ActivityThread.installContentProviders uses
                 initOrder=_v(attrs, "initOrder", 0), process=_v(attrs, "process"))
+            if tag == "activity-alias" and "targetActivity" in attrs:
+                current_component["targetActivity"] = _v(attrs, "targetActivity")
             info["components"].append(current_component)
             if tag in ("activity", "activity-alias"):
                 current_activity = name
                 info["activities"].append(name)
-        elif tag == "intent-filter" and current_component is not None and len(stack) >= 3 and stack[-3] == "application":
-            current_component["filters"].append({"actions": [], "categories": [], "schemes": [], "hosts": [], "types": []})
-        elif (tag in ("action", "category", "data") and parent == "intent-filter" and current_component is not None
-                and current_component["filters"] and len(stack) >= 4 and stack[-4] == "application"):
-            f = current_component["filters"][-1]
-            if tag == "action":
-                f["actions"].append(_v(attrs, "name"))
-            elif tag == "category":
-                f["categories"].append(_v(attrs, "name"))
-            else:
-                for key, out in (("scheme", "schemes"), ("host", "hosts"), ("mimeType", "types")):
-                    if _v(attrs, key) is not None:
-                        f[out].append(_v(attrs, key))
         if tag == "category" and _v(attrs, "name") == "android.intent.category.LAUNCHER" and "activity" in stack[-3:-1] + ["activity-alias"]:
             info["launcher"] = info["launcher"] or current_activity
     return info
